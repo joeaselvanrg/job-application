@@ -1,0 +1,874 @@
+/**
+ * Plan how to fill an application form. This file does not open a browser,
+ * does not log in, and does not submit an application.
+ *
+ * The Cursor browser session is the driver. It reads the page, passes a
+ * snapshot here, and may apply only the fill, select, and upload actions
+ * in the returned plan. A stop entry ends the run.
+ *
+ * Screening questions match by meaning only when that meaning is unambiguous.
+ * Salary, notice period, sponsorship, visa status, and relocation are answered
+ * only from an explicit instructions.md line. They are never inferred.
+ *
+ *   node automation/application_filler.js
+ *   node automation/application_filler.js --self-check
+ */
+
+const fs = require("fs");
+const path = require("path");
+
+const ROOT = path.resolve(__dirname, "..");
+const PROFILE_PATH = path.join(ROOT, "profile.json");
+const INSTRUCTIONS_PATH = path.join(ROOT, "instructions.md");
+const RESUME_CANDIDATES = ["resume.pdf", "resume.pdf.pdf"];
+
+const SUBMIT_BUTTONS = /^(submit|submit application|send application|apply|easy apply|review and submit|finish|finish application)$/;
+const SECURITY_TEXT = [
+  "captcha",
+  "recaptcha",
+  "hcaptcha",
+  "not a robot",
+  "verify you are human",
+  "one-time password",
+  "one time password",
+  "verification code",
+  "two-factor",
+  "two factor",
+  "multi-factor",
+  "authenticator app",
+];
+
+function readText(filePath) {
+  return fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : "";
+}
+
+function normalize(value) {
+  return String(value || "")
+    .toLowerCase()
+    .replace(/[*_:./]+/g, " ")
+    .replace(/[^a-z0-9+@\s-]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function hasPhrase(text, phrase) {
+  const escaped = phrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|\\s)${escaped}(?:\\s|$)`).test(text);
+}
+
+function cleanLabel(value) {
+  return normalize(value)
+    .replace(/\b(optional|required|mandatory)\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function labelIs(label, phrases) {
+  const cleaned = cleanLabel(label);
+  return phrases.some((phrase) => cleaned === phrase);
+}
+
+function parseInstructions(text) {
+  const entries = new Map();
+  for (const line of String(text || "").split(/\r?\n/)) {
+    const match = line.match(/^\s*([^:#\n][^:]{0,120}):\s*(\S.*)$/);
+    if (!match) continue;
+    entries.set(normalize(match[1]), match[2].trim());
+  }
+  return entries;
+}
+
+function instructionValue(entries, keys) {
+  for (const key of keys) {
+    const value = entries.get(normalize(key));
+    if (value) return value;
+  }
+  return null;
+}
+
+function resolveResume() {
+  for (const name of RESUME_CANDIDATES) {
+    const fullPath = path.join(ROOT, name);
+    if (fs.existsSync(fullPath)) return fullPath;
+  }
+  return null;
+}
+
+function latestEducation(profile) {
+  const rows = Array.isArray(profile.education) ? profile.education : [];
+  const dated = rows
+    .map((row) => ({ row, year: Number(String(row.end || "").match(/\d{4}/)?.[0]) }))
+    .filter((item) => Number.isFinite(item.year));
+  if (!dated.length) return { row: null, ambiguous: false };
+  const newest = Math.max(...dated.map((item) => item.year));
+  const winners = dated.filter((item) => item.year === newest);
+  if (winners.length !== 1) return { row: null, ambiguous: true };
+  return { row: winners[0].row, ambiguous: false };
+}
+
+function experienceNumber(text) {
+  const match = String(text || "").match(/(\d+(?:\.\d+)?)/);
+  return match ? Number(match[1]) : null;
+}
+
+function loadCandidate(options = {}) {
+  const profile = JSON.parse(fs.readFileSync(options.profilePath || PROFILE_PATH, "utf8"));
+  const instructions = parseInstructions(
+    options.instructionsText != null ? options.instructionsText : readText(options.instructionsPath || INSTRUCTIONS_PATH)
+  );
+  const personal = profile.personal || {};
+  const professional = profile.professional || {};
+  const links = profile.links || {};
+  const education = latestEducation(profile);
+  const educationRow = education.row;
+  const experienceText = professional.totalProfessionalExperience || null;
+  return {
+    profile,
+    instructions,
+    resumePath: options.resumePath === undefined ? resolveResume() : options.resumePath,
+    educationAmbiguous: education.ambiguous,
+    answers: {
+      fullName: personal.fullName || null,
+      firstName: instructionValue(instructions, ["first name", "given name"]),
+      lastName: instructionValue(instructions, ["last name", "surname", "family name"]),
+      email: personal.email || null,
+      phone: personal.phone || null,
+      location: personal.location || instructionValue(instructions, ["location", "current location", "city", "current city"]),
+      currentCompany: professional.currentCompany || null,
+      currentJobTitle: professional.currentJobTitle || null,
+      experienceText,
+      experienceYears: experienceNumber(experienceText),
+      linkedin: links.linkedin || null,
+      github: links.github || null,
+      degree: educationRow ? educationRow.degree || null : null,
+      institution: educationRow ? educationRow.institution || null : null,
+      educationText: educationRow
+        ? [educationRow.degree, educationRow.fieldOfStudy, educationRow.institution, educationRow.end].filter(Boolean).join(", ")
+        : null,
+    },
+  };
+}
+
+function pageText(page) {
+  return normalize([page.title, page.text, ...(page.buttons || [])].filter(Boolean).join(" "));
+}
+
+function isSecurityPage(page) {
+  if ((page.fields || []).some((field) => field.type === "password")) {
+    return "The page asks for a password or login. Login fields are not filled.";
+  }
+  const text = pageText(page);
+  const hit = SECURITY_TEXT.find((phrase) => text.includes(phrase));
+  if (hit) return `The page contains a security check (${hit}). It was not bypassed.`;
+  return null;
+}
+
+function isReviewPage(page) {
+  const text = pageText(page);
+  const saysReview = hasPhrase(text, "review your application") || hasPhrase(text, "review and submit");
+  const editable = (page.fields || []).filter((field) => field.type !== "hidden");
+  return saysReview && editable.length === 0;
+}
+
+function isApplicationPage(page) {
+  const editable = (page.fields || []).filter((field) => field.type !== "hidden");
+  if (!editable.length) return false;
+  const text = pageText(page);
+  return (
+    page.stage === "application" ||
+    /\b(application|apply|easy apply)\b/.test(text) ||
+    editable.some((field) => labelIs(normalize(field.label), ["email", "phone", "full name", "first name", "resume", "cv"]))
+  );
+}
+
+function isCompanyJobSearch(page) {
+  const url = String(page.url || "").toLowerCase();
+  if (url.includes("linkedin.com")) return false;
+  const text = pageText(page);
+  const pathOnly = url.split("?")[0];
+  const searchUrl = /jobsearch|job-search|\/jobs\/search|careers\/search|search-results/.test(url);
+  const genericCareers = /\/careers\/?$/.test(pathOnly);
+  const searchWords = /search jobs|job search|find your next opportunity|no jobs available that match|jobs that match your search/.test(text);
+  const manyJobs = (page.listings || []).length >= 2;
+  if (searchUrl || genericCareers) return true;
+  return searchWords && manyJobs;
+}
+
+function isJobPosting(page) {
+  const editable = (page.fields || []).filter((field) => field.type !== "hidden");
+  if (editable.length) return false;
+  const buttons = (page.buttons || []).map(normalize);
+  return buttons.some((label) => SUBMIT_BUTTONS.test(label)) || /\b(job description|about the job)\b/.test(pageText(page));
+}
+
+function optionLabels(field) {
+  return (field.options || []).map((option) => (typeof option === "string" ? option : option.label || option.value || ""));
+}
+
+function matchingOptions(options, phrases) {
+  const hits = [];
+  for (const option of options) {
+    const key = normalize(option);
+    const matched = phrases.some((phrase) => key === normalize(phrase) || hasPhrase(key, normalize(phrase)));
+    if (matched) hits.push(option);
+  }
+  return [...new Set(hits)];
+}
+
+function experiencePhrases(answers) {
+  const phrases = [];
+  if (answers.experienceText) phrases.push(answers.experienceText);
+  if (answers.experienceYears != null) {
+    const years = String(answers.experienceYears);
+    phrases.push(years, `${years} year`, `${years} years`, `${years}+`, `${years}+ year`, `${years}+ years`);
+  }
+  return phrases;
+}
+
+const DEGREE_PHRASES = {
+  "b tech": ["b tech", "btech", "bachelor of technology"],
+  diploma: ["diploma"],
+};
+
+function knownValue(candidate, key) {
+  const value = candidate.answers[key];
+  if (value == null || String(value).trim() === "") return null;
+  return String(value);
+}
+
+function catalogDecision(field, candidate) {
+  const type = field.type || "text";
+  const rules = [
+    { id: "firstName", phrases: ["first name", "given name"], key: "firstName" },
+    { id: "lastName", phrases: ["last name", "surname", "family name"], key: "lastName" },
+    { id: "fullName", phrases: ["full name", "legal name", "your name", "name"], key: "fullName" },
+    { id: "email", phrases: ["email", "e mail", "email address"], key: "email" },
+    { id: "phone", phrases: ["phone", "mobile", "phone number", "mobile number", "mobile phone", "mobile phone number", "contact number", "telephone"], key: "phone" },
+    { id: "location", phrases: ["location", "current location", "city", "current city"], key: "location" },
+    { id: "currentCompany", phrases: ["current company", "current company name", "current employer", "present company", "present employer"], key: "currentCompany" },
+    { id: "currentJobTitle", phrases: ["current job title", "current title", "current position", "present title"], key: "currentJobTitle" },
+    { id: "experience", phrases: ["years of experience", "total experience", "total years of experience", "overall experience"], key: "experienceText" },
+    { id: "linkedin", phrases: ["linkedin", "linkedin url", "linkedin profile"], key: "linkedin" },
+    { id: "github", phrases: ["github", "github url", "github profile"], key: "github" },
+    { id: "institution", phrases: ["university", "college", "institution"], key: "institution" },
+    { id: "education", phrases: ["education", "highest education"], key: "educationText" },
+    { id: "degree", phrases: ["degree", "highest degree", "qualification"], key: "degree" },
+  ];
+  const rule = rules.find((item) => labelIs(field.label, item.phrases));
+  if (!rule) return null;
+
+  if (["education", "degree", "institution"].includes(rule.id) && candidate.educationAmbiguous) {
+    return stopDecision(field, "More than one education record ends in the same year.");
+  }
+
+  if (type === "file") return null;
+
+  let value = knownValue(candidate, rule.key);
+  if (!value) {
+    return missingDecision(field, `${rule.id} is not in profile.json or instructions.md.`);
+  }
+  if (rule.id === "phone" && labelIs(field.label, ["mobile phone", "mobile phone number"])) {
+    const national = value.replace(/^\+91[-\s]?/, "");
+    if (national) value = national;
+  }
+
+  if (type === "select" || type === "radio") {
+    const phrases = rule.id === "experience"
+      ? experiencePhrases(candidate.answers)
+      : rule.id === "degree"
+        ? DEGREE_PHRASES[normalize(value)] || [value]
+        : [value];
+    const hits = matchingOptions(optionLabels(field), phrases);
+    if (hits.length === 1) {
+      return { action: "select", field, value: hits[0], reason: `The option matches ${rule.id} from the profile.` };
+    }
+    return stopDecision(field, hits.length
+      ? `More than one option matches ${rule.id}: ${hits.join(", ")}.`
+      : `No option clearly matches ${rule.id} (${value}).`);
+  }
+
+  if (type === "checkbox") {
+    return stopDecision(field, "A single checkbox is not a clear yes or no from the profile.");
+  }
+
+  const written = type === "number" && rule.id === "experience" ? String(candidate.answers.experienceYears) : value;
+  if (type === "number" && rule.id === "experience" && candidate.answers.experienceYears == null) {
+    return missingDecision(field, "The experience text has no number.");
+  }
+  return {
+    action: "fill",
+    field,
+    value: written,
+    reason: type === "number" && rule.id === "experience"
+      ? `Number taken from "${value}".`
+      : `Copied from ${rule.id}.`,
+  };
+}
+
+function countryCodeDecision(field, candidate) {
+  const label = normalize(field.label);
+  if (!labelIs(label, ["country code", "phone country", "phone country code", "dial code"])) return null;
+  const phone = knownValue(candidate, "phone");
+  if (!phone || !phone.startsWith("+91")) {
+    return missingDecision(field, "The phone number does not state a country code.");
+  }
+  if (field.type !== "select" && field.type !== "radio") {
+    return { action: "fill", field, value: "+91", reason: "Country code taken from the phone number." };
+  }
+  const hits = matchingOptions(optionLabels(field), ["+91", "india", "india (+91)", "india +91"]);
+  if (hits.length === 1) {
+    return { action: "select", field, value: hits[0], reason: "The option matches the +91 phone number." };
+  }
+  return stopDecision(field, hits.length
+    ? `More than one country option matches +91: ${hits.join(", ")}.`
+    : "No country option clearly matches +91.");
+}
+
+function resumeDecision(field, candidate) {
+  if (field.type !== "file") return null;
+  const label = normalize(field.label);
+  if (labelIs(label, ["cover letter"])) {
+    return stopDecision(field, "A cover letter is not available.");
+  }
+  if (!labelIs(label, ["resume", "upload resume", "resume upload", "cv", "curriculum vitae"])) return null;
+  if (!candidate.resumePath) return stopDecision(field, "No resume file was found. Expected resume.pdf.");
+  return {
+    action: "upload",
+    field,
+    value: candidate.resumePath,
+    reason: `Resume file ${path.basename(candidate.resumePath)}.`,
+  };
+}
+
+function consentDecision(field) {
+  const label = normalize(field.label);
+  const consent = ["i agree", "terms", "privacy", "consent", "i certify", "i acknowledge"].some((phrase) => hasPhrase(label, phrase) || label.startsWith(phrase));
+  if (!consent) return null;
+  return stopDecision(field, "Consent is not recorded in profile.json. It was not checked.");
+}
+
+const EXPERIENCE_ALLOWED = new Set([
+  "how", "many", "what", "is", "your", "do", "you", "have", "please", "enter",
+  "specify", "state", "the", "of", "a", "an", "number", "total", "overall",
+  "professional", "work", "years", "year", "experience", "experienced",
+  "in", "to", "date", "currently", "current", "present", "now",
+]);
+
+const TOPIC_KEYS = {
+  sponsorship: ["sponsorship", "require sponsorship", "requires sponsorship"],
+  visa: ["visa status", "work authorization", "work authorisation", "authorized to work", "authorised to work"],
+  currentCtc: ["current ctc", "current salary"],
+  expectedCtc: ["expected ctc", "expected salary", "salary expectation"],
+  notice: ["notice period"],
+  relocation: ["willing to relocate", "relocation"],
+};
+
+const TOPIC_WORDS = {
+  sponsorship: "sponsor sponsorship sponsored require requires required requiring need needs needed will would you your do does a an the to for now or in future employment work visa",
+  visa: "visa status work authorization authorisation authorized authorised permit right legally legal are you your do to the a an have",
+  currentCtc: "current present ctc salary compensation remuneration package what is your please enter annual my",
+  expectedCtc: "expected desired expectation ctc salary compensation remuneration package what is your please enter annual my",
+  notice: "notice period what is your please enter in days day months month the a an",
+  relocation: "willing willingness relocate relocation open able can you are to do your a an the",
+};
+
+const TOPIC_LABEL = {
+  sponsorship: "sponsorship",
+  visa: "visa or work authorization",
+  currentCtc: "current CTC",
+  expectedCtc: "expected CTC",
+  notice: "notice period",
+  relocation: "relocation",
+  salaryUncertain: "salary or CTC",
+};
+
+function extraWords(text, allowed) {
+  const allow = allowed instanceof Set ? allowed : new Set(allowed.split(" "));
+  return text.split(" ").filter((word) => word && !allow.has(word));
+}
+
+function salaryTopic(text) {
+  const mentions = /\b(ctc|salary|compensation|remuneration)\b/.test(text)
+    || (/\b(package|pay)\b/.test(text) && /\b(current|present|expected|desired|annual)\b/.test(text));
+  if (!mentions) return null;
+  const current = /\b(current|present)\b/.test(text);
+  const expected = /\b(expected|desired|expectation)\b/.test(text);
+  if (current && expected) return "salaryUncertain";
+  if (current) return "currentCtc";
+  if (expected) return "expectedCtc";
+  return "salaryUncertain";
+}
+
+function detectTopics(text) {
+  const topics = [];
+  const sponsorship = /\b(sponsor|sponsorship|sponsored)\b/.test(text);
+  if (sponsorship) topics.push("sponsorship");
+  const salary = salaryTopic(text);
+  if (salary) topics.push(salary);
+  if (/\bnotice period\b/.test(text)) topics.push("notice");
+  if (/\b(relocate|relocation)\b/.test(text)) topics.push("relocation");
+  const visa = /\b(citizenship|citizen|work permit)\b/.test(text)
+    || text.includes("work authorization")
+    || text.includes("work authorisation")
+    || text.includes("authorized to work")
+    || text.includes("authorised to work")
+    || text.includes("right to work")
+    || (/\b(visa|h-?1b)\b/.test(text) && !sponsorship);
+  if (visa) topics.push("visa");
+  return topics;
+}
+
+function fillKnown(field, value, reason, phrases) {
+  const type = field.type || "text";
+  if (value == null || String(value).trim() === "") return missingDecision(field, reason);
+  if (type === "select" || type === "radio") {
+    const hits = matchingOptions(optionLabels(field), phrases || [value]);
+    if (hits.length === 1) return { action: "select", field, value: hits[0], reason };
+    return stopDecision(field, hits.length
+      ? `More than one option matches: ${hits.join(", ")}.`
+      : `No option clearly matches "${value}".`);
+  }
+  if (type === "checkbox") return stopDecision(field, "A single checkbox is not a clear yes or no from the profile.");
+  if (type === "number") {
+    const numeric = String(value).trim().match(/^\d+(?:\.\d+)?$/);
+    if (!numeric) return stopDecision(field, `"${value}" is not a plain number for this field.`);
+    return { action: "fill", field, value: numeric[0], reason };
+  }
+  return { action: "fill", field, value: String(value), reason };
+}
+
+function sensitiveDecision(field, candidate, text) {
+  const topics = detectTopics(text);
+  if (!topics.length) return null;
+  if (topics.length > 1 || topics[0] === "salaryUncertain") {
+    const label = topics.length > 1 ? topics.map((topic) => TOPIC_LABEL[topic]).join(" and ") : "salary or CTC";
+    return stopDecision(field, `This question is ambiguous (${label}). Confirm the answer before continuing.`);
+  }
+  const topic = topics[0];
+  const configured = instructionValue(candidate.instructions, TOPIC_KEYS[topic]);
+  const leftover = extraWords(text, TOPIC_WORDS[topic]);
+  if (leftover.length) {
+    return stopDecision(field, `This ${TOPIC_LABEL[topic]} question is more specific than a configured yes or no (${leftover.join(", ")}). It was not inferred.`);
+  }
+  if (!configured) {
+    return stopDecision(field, `${TOPIC_LABEL[topic]} is not explicitly configured. Confirm the answer before continuing.`);
+  }
+  return fillKnown(
+    field,
+    configured,
+    `Copied from the configured ${TOPIC_LABEL[topic]} answer.`,
+    [configured]
+  );
+}
+
+function experienceSemanticDecision(field, candidate, text) {
+  if (!/\byears?\b/.test(text) || !/\bexperienced?\b/.test(text)) return null;
+  const leftover = extraWords(text, EXPERIENCE_ALLOWED);
+  if (leftover.length) {
+    return stopDecision(field, `This experience question is more specific than total professional experience (${leftover.join(", ")}). It was not inferred.`);
+  }
+  const answers = candidate.answers;
+  if (!answers.experienceText) return missingDecision(field, "totalProfessionalExperience is empty.");
+  const type = field.type || "text";
+  if (type === "number") {
+    if (answers.experienceYears == null) return missingDecision(field, "The experience text has no number.");
+    return fillKnown(field, String(answers.experienceYears), `Number taken from "${answers.experienceText}".`);
+  }
+  const phrases = type === "select" || type === "radio" ? experiencePhrases(answers) : [answers.experienceText];
+  return fillKnown(field, answers.experienceText, "The question asks for total professional experience.", phrases);
+}
+
+function screeningDecision(field, candidate) {
+  const text = cleanLabel(field.label);
+  if (!text) return null;
+  return sensitiveDecision(field, candidate, text) || experienceSemanticDecision(field, candidate, text);
+}
+
+function instructionDecision(field, candidate) {
+  const label = cleanLabel(field.label);
+  if (!label || !candidate.instructions.has(label)) return null;
+  if (field.type === "select" || field.type === "radio" || field.type === "checkbox") {
+    const hits = matchingOptions(optionLabels(field), [candidate.instructions.get(label)]);
+    if (hits.length !== 1) {
+      return stopDecision(field, "instructions.md has an answer, but no single option matches it.");
+    }
+    return { action: "select", field, value: hits[0], reason: "The option matches an instructions.md line with this exact label." };
+  }
+  return {
+    action: "fill",
+    field,
+    value: candidate.instructions.get(label),
+    reason: "Copied from an instructions.md line with this exact label.",
+  };
+}
+
+function missingDecision(field, reason) {
+  if (field.required === false) return { action: "skip", field, value: null, reason };
+  return stopDecision(field, reason);
+}
+
+function stopDecision(field, reason) {
+  return { action: "stop", field, value: null, reason };
+}
+
+function decideField(field, candidate) {
+  if (!field || !String(field.label || "").trim()) {
+    return stopDecision(field || { label: "(unlabeled)" }, "The field has no label.");
+  }
+  if (field.type === "hidden") {
+    return { action: "skip", field, value: null, reason: "Hidden field." };
+  }
+  if (field.type === "password") {
+    return stopDecision(field, "Password fields are never filled.");
+  }
+  const consent = consentDecision(field);
+  if (consent) return consent;
+  const resume = resumeDecision(field, candidate);
+  if (resume) return resume;
+  const country = countryCodeDecision(field, candidate);
+  if (country) return country;
+  const catalog = catalogDecision(field, candidate);
+  if (catalog) return catalog;
+  const instructed = instructionDecision(field, candidate);
+  if (instructed) return instructed;
+  const screening = screeningDecision(field, candidate);
+  if (screening) return screening;
+  return stopDecision(field, "No matching answer is stored in profile.json or instructions.md. Confirm this question before continuing.");
+}
+
+function logDecision(decision) {
+  const label = decision.field?.label || "(unlabeled)";
+  if (decision.action === "stop") return `[stop] ${label} — ${decision.reason}`;
+  if (decision.action === "skip") return `[skipped] ${label} — ${decision.reason}`;
+  return `[selected] ${label} = ${decision.value} — ${decision.reason}`;
+}
+
+function planApplication(input) {
+  const page = input.page || {};
+  const candidate = input.candidate || loadCandidate();
+  const logs = [];
+  const actions = [];
+  const finish = (status, stop) => ({
+    status,
+    stopped: status !== "ready",
+    submitBlocked: true,
+    logs,
+    actions,
+    stop,
+  });
+
+  logs.push(`[detected] page ${page.url || "(no url)"}`);
+  const security = isSecurityPage(page);
+  if (security) {
+    logs.push(`[stop] ${security}`);
+    return finish("stopped", { field: null, reason: security });
+  }
+  if (isCompanyJobSearch(page)) {
+    const reason = "This is a company job-search page, not the application for this job. No other job was selected.";
+    logs.push(`[stop] ${reason}`);
+    return finish("stopped", { field: null, reason });
+  }
+  if (isReviewPage(page)) {
+    const reason = "This is the Review/Submit stage. The application was not submitted.";
+    logs.push(`[stop] ${reason}`);
+    return finish("stopped", { field: null, reason });
+  }
+  if (!isApplicationPage(page)) {
+    const reason = isJobPosting(page)
+      ? "This is a job posting, not an application form. Apply was not clicked."
+      : "This page does not look like an application form. Nothing was filled.";
+    logs.push(`[stop] ${reason}`);
+    return finish("stopped", { field: null, reason });
+  }
+
+  for (const field of page.fields || []) {
+    logs.push(`[detected] ${field.label || "(unlabeled)"} (${field.type || "text"})`);
+    const decision = decideField(field, candidate);
+    logs.push(logDecision(decision));
+    if (decision.action === "stop") {
+      return finish("stopped", { field: decision.field?.label || null, reason: decision.reason });
+    }
+    if (decision.action !== "skip") actions.push(decision);
+  }
+
+  const submit = (page.buttons || []).find((label) => SUBMIT_BUTTONS.test(normalize(label)));
+  if (submit) logs.push(`[skipped] ${submit} — applications are never submitted`);
+  logs.push("[stop] The detected fields are planned. Review/Submit was not clicked.");
+  return finish("ready", null);
+}
+
+function printCandidate(candidate) {
+  console.log("Application filler answer sheet");
+  console.log(`Resume: ${candidate.resumePath || "not found"}`);
+  const rows = [
+    ["Full name", candidate.answers.fullName],
+    ["First name", candidate.answers.firstName],
+    ["Last name", candidate.answers.lastName],
+    ["Email", candidate.answers.email],
+    ["Phone", candidate.answers.phone],
+    ["Location", candidate.answers.location],
+    ["Current company", candidate.answers.currentCompany],
+    ["Current job title", candidate.answers.currentJobTitle],
+    ["Experience", candidate.answers.experienceText],
+    ["LinkedIn", candidate.answers.linkedin],
+    ["GitHub", candidate.answers.github],
+    ["Education", candidate.answers.educationText],
+    ["Degree", candidate.answers.degree],
+    ["Willing to relocate", instructionValue(candidate.instructions, ["willing to relocate", "relocation"])],
+    ["Sponsorship", instructionValue(candidate.instructions, ["sponsorship", "require sponsorship"])],
+    ["Visa or work authorization", instructionValue(candidate.instructions, ["visa status", "work authorization", "authorized to work"])],
+    ["Current CTC", instructionValue(candidate.instructions, ["current ctc", "current salary"])],
+    ["Expected CTC", instructionValue(candidate.instructions, ["expected ctc", "expected salary"])],
+    ["Notice period", instructionValue(candidate.instructions, ["notice period"])],
+  ];
+  for (const [label, value] of rows) {
+    console.log(`${label}: ${value || "(unknown — will skip or stop)"}`);
+  }
+  console.log("No browser was opened. No application was submitted.");
+}
+
+function selfCheck() {
+  const candidate = loadCandidate({ instructionsText: "" });
+  const withName = loadCandidate({
+    instructionsText: "First name: Joea\nLast name: Selvan\nPreferred locations: Kochi\n",
+  });
+  const field = (label, type, extra = {}) => ({ label, type, required: true, ...extra });
+  const cases = [
+    {
+      name: "fills known contact fields and does not submit",
+      candidate,
+      page: {
+        url: "https://example.test/apply",
+        title: "Application",
+        text: "Application form",
+        buttons: ["Submit application"],
+        fields: [
+          field("Full Name", "text"),
+          field("Email", "email"),
+          field("Phone", "tel"),
+          field("Current Company", "text"),
+          field("Current Job Title", "text"),
+          field("Years of Experience", "text"),
+          field("LinkedIn", "text"),
+          field("GitHub", "text"),
+          field("Education", "text"),
+          field("Degree", "select", { options: ["Bachelor of Technology", "Master of Science"] }),
+          field("Resume", "file"),
+          field("City", "text", { required: false }),
+        ],
+      },
+      expectStatus: "ready",
+      expectActions: ["fill", "fill", "fill", "fill", "fill", "fill", "fill", "fill", "fill", "select", "upload"],
+    },
+    {
+      name: "stops on a required first name",
+      candidate,
+      page: applicationPage([field("First Name", "text")]),
+      expectStatus: "stopped",
+      expectStop: "First Name",
+    },
+    {
+      name: "uses an instructions.md first and last name",
+      candidate: withName,
+      page: applicationPage([field("First Name", "text"), field("Last Name", "text"), field("City", "text", { required: false })]),
+      expectStatus: "ready",
+      expectValues: ["Joea", "Selvan"],
+    },
+    {
+      name: "stops on an unknown screening question",
+      candidate,
+      page: applicationPage([
+        field("Email", "email"),
+        field("Will you now or in the future require sponsorship?", "radio", { options: ["Yes", "No"] }),
+      ]),
+      expectStatus: "stopped",
+      expectStop: "Will you now or in the future require sponsorship?",
+    },
+    {
+      name: "stops when experience options do not clearly match",
+      candidate,
+      page: applicationPage([field("Years of Experience", "select", { options: ["3-5 years", "6-8 years"] })]),
+      expectStatus: "stopped",
+    },
+    {
+      name: "selects an experience option that says 1+ year",
+      candidate,
+      page: applicationPage([field("Years of Experience", "select", { options: ["1+ year", "3-5 years"] })]),
+      expectStatus: "ready",
+      expectValues: ["1+ year"],
+    },
+    {
+      name: "stops on captcha before filling",
+      candidate,
+      page: { url: "https://example.test/apply", title: "Verify", text: "Please complete the reCAPTCHA", fields: [field("Email", "email")], buttons: [] },
+      expectStatus: "stopped",
+    },
+    {
+      name: "stops on a review page",
+      candidate,
+      page: { url: "https://example.test/review", title: "Review your application", text: "Review your application", fields: [], buttons: ["Submit"] },
+      expectStatus: "stopped",
+    },
+    {
+      name: "does not treat a company job search as an application",
+      candidate,
+      page: {
+        url: "https://www.accenture.com/in-en/careers/jobsearch",
+        title: "Search Jobs | Accenture",
+        text: "Search jobs at Accenture. Access Application. There are currently no jobs available that match your search criteria.",
+        buttons: ["Accept All Cookies"],
+        listings: ["Lead Backend Developer - Node.js", "Senior Lead- Java"],
+        fields: [field("Email", "email")],
+      },
+      expectStatus: "stopped",
+    },
+    {
+      name: "does not click apply on a job posting",
+      candidate,
+      page: { url: "https://example.test/job", title: "Java Developer", text: "About the job", fields: [], buttons: ["Easy Apply"] },
+      expectStatus: "stopped",
+    },
+    {
+      name: "uses total experience for an unambiguous years question",
+      candidate,
+      page: applicationPage([
+        field("How many years of professional experience?", "text"),
+        field("Total years of experience?", "text"),
+        field("Years of work experience?", "text"),
+      ]),
+      expectStatus: "ready",
+      expectValues: ["1+ year", "1+ year", "1+ year"],
+    },
+    {
+      name: "does not infer a technology-specific experience question",
+      candidate,
+      page: applicationPage([field("How many years of Java experience?", "text")]),
+      expectStatus: "stopped",
+      expectStop: "How many years of Java experience?",
+    },
+    {
+      name: "stops current ctc unless configured",
+      candidate,
+      page: applicationPage([field("Current CTC?", "text")]),
+      expectStatus: "stopped",
+      expectStop: "Current CTC?",
+    },
+    {
+      name: "stops relocation unless configured",
+      candidate,
+      page: applicationPage([field("Are you willing to relocate?", "radio", { options: ["Yes", "No"] })]),
+      expectStatus: "stopped",
+      expectStop: "Are you willing to relocate?",
+    },
+    {
+      name: "answers relocation only from an explicit preference",
+      candidate: loadCandidate({ instructionsText: "Willing to relocate: Yes\n" }),
+      page: applicationPage([field("Are you willing to relocate?", "radio", { options: ["Yes", "No"] })]),
+      expectStatus: "ready",
+      expectValues: ["Yes"],
+    },
+    {
+      name: "stops a city-specific relocation question",
+      candidate: loadCandidate({ instructionsText: "Willing to relocate: Yes\n" }),
+      page: applicationPage([field("Are you willing to relocate to Bengaluru?", "radio", { options: ["Yes", "No"] })]),
+      expectStatus: "stopped",
+      expectStop: "Are you willing to relocate to Bengaluru?",
+    },
+    {
+      name: "answers sponsorship only when configured",
+      candidate: loadCandidate({ instructionsText: "Sponsorship: No\n" }),
+      page: applicationPage([field("Do you require sponsorship?", "radio", { options: ["Yes", "No"] })]),
+      expectStatus: "ready",
+      expectValues: ["No"],
+    },
+    {
+      name: "does not use current ctc as expected ctc",
+      candidate: loadCandidate({ instructionsText: "Current CTC: 5 LPA\n" }),
+      page: applicationPage([field("Expected CTC?", "text")]),
+      expectStatus: "stopped",
+      expectStop: "Expected CTC?",
+    },
+    {
+      name: "answers notice period only when configured",
+      candidate: loadCandidate({ instructionsText: "Notice period: 30 days\n" }),
+      page: applicationPage([field("Notice period?", "text")]),
+      expectStatus: "ready",
+      expectValues: ["30 days"],
+    },
+    {
+      name: "does not infer visa status from sponsorship",
+      candidate: loadCandidate({ instructionsText: "Sponsorship: No\n" }),
+      page: applicationPage([field("Are you authorized to work in India?", "radio", { options: ["Yes", "No"] })]),
+      expectStatus: "stopped",
+      expectStop: "Are you authorized to work in India?",
+    },
+  ];
+
+  let failed = 0;
+  for (const test of cases) {
+    const plan = planApplication({ page: test.page, candidate: test.candidate });
+    const problems = [];
+    if (plan.status !== test.expectStatus) problems.push(`status ${plan.status}`);
+    if (plan.actions.some((action) => action.action === "submit" || SUBMIT_BUTTONS.test(normalize(action.value)))) {
+      problems.push("submit action");
+    }
+    if (test.expectActions && plan.actions.map((action) => action.action).join(",") !== test.expectActions.join(",")) {
+      problems.push(`actions ${plan.actions.map((action) => action.action).join(",")}`);
+    }
+    if (test.expectValues && test.expectValues.some((value, index) => plan.actions[index]?.value !== value)) {
+      problems.push(`values ${plan.actions.map((action) => action.value).join(" | ")}`);
+    }
+    if (test.expectStop && plan.stop?.field !== test.expectStop) problems.push(`stop ${plan.stop?.field}`);
+    if (problems.length) {
+      failed += 1;
+      console.log(`FAIL ${test.name}: ${problems.join("; ")}`);
+      console.log(plan.logs.join("\n"));
+    } else {
+      console.log(`PASS ${test.name}`);
+    }
+  }
+  if (!candidate.resumePath) {
+    failed += 1;
+    console.log("FAIL resume file was not found");
+  }
+  if (failed) {
+    console.log(`${failed} self-check failure(s).`);
+    process.exitCode = 1;
+    return;
+  }
+  console.log("Self-check passed. No browser was opened.");
+}
+
+function applicationPage(fields) {
+  return {
+    url: "https://example.test/apply",
+    title: "Application",
+    text: "Application form",
+    buttons: ["Submit"],
+    fields,
+  };
+}
+
+function main() {
+  if (process.argv.includes("--self-check")) {
+    selfCheck();
+    return;
+  }
+  const urlArg = process.argv.find((arg) => arg.startsWith("--url="));
+  if (urlArg) {
+    console.log("This command does not open a job URL.");
+    console.log("Pass a page snapshot to planApplication() from the Cursor browser session.");
+    console.log("No application was submitted.");
+    return;
+  }
+  printCandidate(loadCandidate());
+}
+
+module.exports = {
+  loadCandidate,
+  planApplication,
+  decideField,
+  isCompanyJobSearch,
+};
+
+if (require.main === module) main();

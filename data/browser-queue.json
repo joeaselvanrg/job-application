@@ -1,0 +1,27 @@
+{
+  "generatedAt": "2026-11-13T06:23:31.389Z",
+  "count": 2,
+  "skipped": 0,
+  "jobs": [
+    {
+      "url": "https://www.linkedin.com/jobs/view/4469241056",
+      "company": "Accenture in India",
+      "title": "Backend Developer - Java",
+      "score": 74,
+      "eligibility": "stretch",
+      "applicationType": "external",
+      "externalApplyUrl": null,
+      "priority": 1
+    },
+    {
+      "url": "https://www.linkedin.com/jobs/view/4484437004",
+      "company": "Geojit Technologies",
+      "title": "Java Software Engineer",
+      "score": 74,
+      "eligibility": "stretch",
+      "applicationType": "easy_apply",
+      "externalApplyUrl": null,
+      "priority": 2
+    }
+  ]
+}

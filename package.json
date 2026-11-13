@@ -1,0 +1,12 @@
+{
+  "name": "job-application-automation",
+  "private": true,
+  "scripts": {
+    "pipeline": "node automation/pipeline.js",
+    "login": "node automation/playwright_runner.js --login",
+    "browser": "node automation/playwright_runner.js --limit 1"
+  },
+  "dependencies": {
+    "playwright": "^1.49.1"
+  }
+}

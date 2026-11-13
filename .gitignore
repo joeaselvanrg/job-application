@@ -1,0 +1,6 @@
+node_modules/
+data/browser-profile/
+data/browser-profile-old/
+profile.json
+applications.csv
+resume.pdf

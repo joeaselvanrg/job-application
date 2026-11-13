@@ -1,0 +1,62 @@
+{
+  "generatedAt": "2026-11-13T06:23:31.386Z",
+  "rejected": 8,
+  "duplicatesRemoved": 0,
+  "jobs": [
+    {
+      "company": "Accenture in India",
+      "jobTitle": "Backend Developer - Java",
+      "location": "Kochi, Kerala, India (On-site)",
+      "url": "https://www.linkedin.com/jobs/view/4469241056",
+      "experienceRequirement": "2-3 years of experience is required. Summary also says 1.5–3 years.",
+      "technologies": [
+        "Java",
+        "Spring Boot",
+        "backend",
+        "Agile"
+      ],
+      "easyApply": false,
+      "platform": "LinkedIn",
+      "externalApplyUrl": null,
+      "eligibility": "stretch",
+      "experienceMatch": false,
+      "matchScore": 74,
+      "reason": "stretch. Possible stretch. Not an excellent match. Experience requirement 2–3 years starts at 2 years, so this is a stretch. Skill total was 79/100 and is capped at 74/100. Title 20/20: Title names Java and a development role. Experience 16/20: The lowest stated minimum is 1.5–3 years; that is 0.5 years above 1 year. The hard filter uses the higher stated floor of 2 years. Java/Spring 22/25: Java is a named requirement, Spring Boot, backend work. Data/API 9/15: API not stated; database not stated; microservices not stated. Location 6/10: In India, outside the preferred cities. Other 6/10: Overlap: agile."
+    },
+    {
+      "company": "Geojit Technologies",
+      "jobTitle": "Java Software Engineer",
+      "location": "Kochi, Kerala, India (On-site)",
+      "url": "https://www.linkedin.com/jobs/view/4484437004",
+      "experienceRequirement": "2–8 years.",
+      "technologies": [
+        "Java",
+        "Core Java",
+        "Spring Boot",
+        "Hibernate",
+        "JPA",
+        "REST APIs",
+        "SQL",
+        "backend",
+        "Git",
+        "Maven",
+        "Agile",
+        "microservices",
+        "AWS",
+        "Azure",
+        "Docker",
+        "JUnit",
+        "Mockito",
+        "Jenkins",
+        "GitLab CI"
+      ],
+      "easyApply": true,
+      "platform": "LinkedIn",
+      "externalApplyUrl": null,
+      "eligibility": "stretch",
+      "experienceMatch": false,
+      "matchScore": 74,
+      "reason": "stretch. Possible stretch. Not an excellent match. Experience requirement 2–8 years starts at 2 years, so this is a stretch. Skill total was 88/100 and is capped at 74/100. Title 20/20: Title names Java and a development role. Experience 12/20: The lowest stated minimum is 2–8 years; that is 1 year above 1 year. Java/Spring 25/25: Java is a named requirement, Spring Boot, Hibernate/JPA, backend work. Data/API 15/15: API named; database named; microservices named. Location 6/10: In India, outside the preferred cities. Other 10/10: Overlap: testing, git, maven, docker, cicd, cloud, agile."
+    }
+  ]
+}
