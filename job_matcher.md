@@ -1,17 +1,21 @@
 # Job matcher
 
-`job_matcher.js` scores each object in `jobs.json` from 0 to 100. Run it with `node job_matcher.js`. It reads:
+`job_matcher.js` is the scoring engine. It gives each job a score from 0 to 100. In the multi-platform flow, `npm run match` calls it from `automation/job_matcher.js` on the jobs that `npm run discover` wrote to `data/discovered-jobs.json`. It can still be run alone with `node job_matcher.js` on a `jobs.json` file. It reads:
 
 - `profile.json` for years of experience and for the fact that this profile is a Java, Spring Boot, REST, SQL, and microservices backend profile
-- `instructions.md` for an optional preferred-location line
-- `applications.csv` for roles that already have a status
-- `jobs.json` for the jobs to score
+- `instructions.md` for the `Preferred locations:` line
+- `applications.csv` and `data/job-history.json` for jobs that already have an outcome
+- the discovered jobs to score
 
-Running `node job_matcher.js` rewrites `eligibility`, `experienceMatch`, `matchScore`, and `reason` on every job. It does not apply to jobs, and it does not change a LinkedIn profile.
+The matcher sets `eligibility`, `experienceMatch`, `matchScore`, and `reason` on every job. It does not apply to jobs, and it does not change any platform profile.
 
-`instructions.md` is empty today. Until it contains a preferred-location line, the matcher uses the default cities below. Candidate years come from `professional.totalProfessionalExperience` in `profile.json`. The current value, `1+ year`, is read as 1 year.
+Candidate years come from `professional.totalProfessionalExperience` in `profile.json`. The current value, `1+ year`, is read as 1 year.
 
-`applications.csv` is empty today. When it has rows, the header should include `url`, `company`, `jobTitle`, and `status`. If a row matches a job by URL, or by company plus title, the matcher copies that status onto the job. It does not add rows.
+A job that matches an `applications.csv` row or a history entry is not queued again. The match uses the platform job ID, the canonical URL, or the company plus title, so the same role found on two platforms counts once. Jobs that were seen only as search cards, without their job page being opened, are held as "awaiting details" and are not scored as eligible.
+
+## Seniority gate
+
+A title containing Senior, Sr, Lead, Principal, Staff, Architect, Manager, Head, Director or VP is rejected even when the posting states no years, because these titles are above a 1+ year profile. A stated 3+ year requirement is still the first reason given.
 
 ## Score
 
@@ -62,7 +66,7 @@ The matcher looks only at `jobTitle`.
 | 4 | The title contains developer or engineer and none of the words above. |
 | 0 | The title is not a software development role. |
 
-Seniority words such as Senior or Lead do not change the title score. They are handled by the experience category.
+Seniority words such as Senior or Lead do not change the title score. They are handled by the seniority gate above.
 
 ## 2. Experience points — 20
 
@@ -168,4 +172,4 @@ Each job uses these fields:
 
 `status` stays `inspected` until `applications.csv` records something else. `matchScore` and `reason` are produced by the script.
 
-Records in `jobs.json` come from LinkedIn job pages that were opened and read in the browser. Technologies and experience text are limited to what those pages showed. Jobs that were only visible as search cards, without an opened description, are not stored.
+Discovered jobs also carry `jobId`, `canonicalUrl`, `applicationType` (Easy Apply or external) and `detailStatus`. Technologies and experience text are limited to what the opened job page showed.

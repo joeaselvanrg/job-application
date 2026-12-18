@@ -1,6 +1,11 @@
 node_modules/
 data/browser-profile/
 data/browser-profile-old/
+data/sessions/
+data/job-history.json
+data/discovered-jobs.json
+logs/
+instructions.local.md
 profile.json
 applications.csv
 resume.pdf

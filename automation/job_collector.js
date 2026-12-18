@@ -1,79 +1,26 @@
 /**
- * Normalize discovered jobs in the terminal. Does not open a browser.
+ * Normalize discovered jobs for matching. The only automatic source is
+ * data/discovered-jobs.json, written by npm run discover; there is no static
+ * job list. A file you collected yourself can be added with --import.
+ * Duplicates (same platform job ID, canonical URL, or company + title) and
+ * jobs that already have an outcome in applications.csv or
+ * data/job-history.json are removed. Does not open a browser.
  *
  *   node automation/job_collector.js
+ *   node automation/job_collector.js --import my-jobs.json
+ *   node automation/job_collector.js --retry
  */
 
 const fs = require("fs/promises");
 const path = require("path");
 
+const { clean, canonicalUrl, dedupeByKeys, jobIdFromUrl, platformFromUrl } = require("./lib/job_identity");
+const { loadProcessedKeys } = require("./application/application_logger");
+
 const ROOT = path.resolve(__dirname, "..");
-const SOURCE_PATHS = [path.join(ROOT, "jobs.json"), path.join(ROOT, "data", "jobs.json")];
+const DISCOVERED_PATH = path.join(ROOT, "data", "discovered-jobs.json");
 const OUTPUT_PATH = path.join(ROOT, "data", "jobs.json");
-const APPLICATIONS_PATH = path.join(ROOT, "applications.csv");
-
-function clean(value) {
-  return String(value || "").replace(/\s+/g, " ").trim();
-}
-
-function canonicalUrl(value) {
-  const text = clean(value);
-  if (!text) return "";
-  try {
-    const parsed = new URL(text);
-    parsed.hash = "";
-    const pathname = parsed.pathname.replace(/\/+$/, "") || "/";
-    return `${parsed.origin}${pathname}${parsed.search}`;
-  } catch (error) {
-    return text.replace(/\/+$/, "");
-  }
-}
-
-function normalizeKey(value) {
-  return clean(value).replace(/\/+$/, "").toLowerCase();
-}
-
-function parseCsv(text) {
-  const rows = [];
-  let row = [];
-  let cell = "";
-  let inQuotes = false;
-  const source = String(text || "").replace(/^\uFEFF/, "");
-  for (let i = 0; i < source.length; i += 1) {
-    const char = source[i];
-    const next = source[i + 1];
-    if (inQuotes) {
-      if (char === '"' && next === '"') {
-        cell += '"';
-        i += 1;
-      } else if (char === '"') inQuotes = false;
-      else cell += char;
-    } else if (char === '"') inQuotes = true;
-    else if (char === ",") {
-      row.push(cell);
-      cell = "";
-    } else if (char === "\n") {
-      row.push(cell);
-      rows.push(row);
-      row = [];
-      cell = "";
-    } else if (char !== "\r") cell += char;
-  }
-  if (cell.length || row.length) {
-    row.push(cell);
-    rows.push(row);
-  }
-  const filled = rows.filter((item) => item.some((value) => String(value).trim()));
-  if (filled.length < 2) return [];
-  const header = filled[0].map((value) => value.trim());
-  return filled.slice(1).map((item) => {
-    const record = {};
-    header.forEach((key, index) => {
-      record[key] = clean(item[index]);
-    });
-    return record;
-  });
-}
+const UNVERIFIED = new Set(["job_url_redirected", "job_identity_mismatch", "job_expired", "already_applied", "job_page_unverified", "error", "captcha_detected", "login_required"]);
 
 async function readJsonList(filePath) {
   try {
@@ -89,33 +36,17 @@ async function readJsonList(filePath) {
   }
 }
 
-async function loadProcessedKeys(csvPath = APPLICATIONS_PATH) {
-  let text = "";
-  try {
-    text = await fs.readFile(csvPath, "utf8");
-  } catch (error) {
-    if (error.code === "ENOENT") return { urls: new Set(), roles: new Set() };
-    throw error;
-  }
-  const urls = new Set();
-  const roles = new Set();
-  for (const row of parseCsv(text)) {
-    if (!clean(row.status)) continue;
-    const url = canonicalUrl(row.url);
-    if (url) urls.add(normalizeKey(url));
-    const role = `${normalizeKey(row.company)}|${normalizeKey(row.jobTitle || row.title)}`;
-    if (role !== "|") roles.add(role);
-  }
-  return { urls, roles };
-}
-
 function normalizeJob(job) {
   if (!job || typeof job !== "object") return null;
   const company = clean(job.company);
   const jobTitle = clean(job.jobTitle || job.title);
-  const url = canonicalUrl(job.url);
+  const rawUrl = clean(job.url || job.jobUrl);
+  const url = canonicalUrl(rawUrl);
   if (!company && !jobTitle && !url) return null;
+  const platform = clean(job.platform) || (url ? platformFromUrl(url) : "") || null;
   return {
+    platform,
+    jobId: clean(job.jobId) || (url ? jobIdFromUrl(url, platform) : "") || null,
     company,
     jobTitle,
     location: clean(job.location),
@@ -123,43 +54,30 @@ function normalizeJob(job) {
     experienceRequirement: clean(job.experienceRequirement || job.experience),
     technologies: Array.isArray(job.technologies) ? job.technologies.map(clean).filter(Boolean) : [],
     easyApply: typeof job.easyApply === "boolean" ? job.easyApply : null,
-    platform: clean(job.platform) || null,
-    externalApplyUrl: canonicalUrl(job.externalApplyUrl || job.externalUrl) || null,
+    externalApplyUrl: clean(job.externalApplyUrl || job.externalUrl) || null,
+    applicationType: clean(job.applicationType) || null,
+    postedAt: clean(job.postedAt || job.postedText) || null,
+    dateDiscovered: clean(job.dateDiscovered) || null,
+    detailStatus: clean(job.detailStatus) || null,
   };
 }
 
-function dedupeJobs(jobs) {
-  const seenUrls = new Set();
-  const seenRoles = new Set();
-  const unique = [];
-  let removed = 0;
-  for (const job of jobs) {
-    const url = normalizeKey(job.url);
-    const role = `${normalizeKey(job.company)}|${normalizeKey(job.jobTitle)}`;
-    if ((url && seenUrls.has(url)) || (role !== "|" && seenRoles.has(role))) {
-      removed += 1;
-      continue;
-    }
-    if (url) seenUrls.add(url);
-    if (role !== "|") seenRoles.add(role);
-    unique.push(job);
-  }
-  return { unique, removed };
-}
-
 async function collectJobs(options = {}) {
-  const sourcePaths = options.sourcePaths || SOURCE_PATHS;
+  const sourcePaths = options.sourcePaths || [DISCOVERED_PATH, ...(options.importPaths || [])];
   const outputPath = options.outputPath || OUTPUT_PATH;
   const lists = await Promise.all(sourcePaths.map((filePath) => readJsonList(filePath)));
   const normalized = lists.flat().map(normalizeJob).filter(Boolean);
-  const { unique, removed } = dedupeJobs(normalized);
-  const processed = await loadProcessedKeys(options.applicationsPath || APPLICATIONS_PATH);
+  const verified = normalized.filter((job) => !UNVERIFIED.has(job.detailStatus));
+  const { unique, removed } = dedupeByKeys(verified);
+  const processed = await loadProcessedKeys({
+    applicationsPath: options.applicationsPath,
+    historyPath: options.historyPath,
+    retry: options.retry === true,
+  });
   const jobs = [];
   let removedProcessed = 0;
   for (const job of unique) {
-    const url = normalizeKey(job.url);
-    const role = `${normalizeKey(job.company)}|${normalizeKey(job.jobTitle)}`;
-    if ((url && processed.urls.has(url)) || (role !== "|" && processed.roles.has(role))) {
+    if (processed.has(job)) {
       removedProcessed += 1;
       continue;
     }
@@ -169,6 +87,7 @@ async function collectJobs(options = {}) {
     generatedAt: new Date().toISOString(),
     count: jobs.length,
     removedDuplicates: removed,
+    removedUnverified: normalized.length - verified.length,
     removedProcessed,
     jobs,
   };
@@ -177,8 +96,17 @@ async function collectJobs(options = {}) {
   return payload;
 }
 
+function readImports(argv) {
+  const paths = [];
+  argv.forEach((arg, index) => {
+    if (arg === "--import" && argv[index + 1]) paths.push(path.resolve(argv[index + 1]));
+    if (arg.startsWith("--import=")) paths.push(path.resolve(arg.slice("--import=".length)));
+  });
+  return paths;
+}
+
 function printCollection(payload) {
-  console.log(`Collected ${payload.count} jobs. Duplicates removed ${payload.removedDuplicates}. Already processed ${payload.removedProcessed}.`);
+  console.log(`Collected ${payload.count} jobs. Duplicates removed ${payload.removedDuplicates}. Unverified job pages removed ${payload.removedUnverified}. Already processed ${payload.removedProcessed}.`);
   console.log("Wrote data/jobs.json");
   console.log("No browser was opened.");
 }
@@ -189,24 +117,27 @@ async function selfCheck() {
   const sourcePath = path.join(directory, "source.json");
   const outputPath = path.join(directory, "jobs.json");
   const csvPath = path.join(directory, "applications.csv");
-  await fs.writeFile(sourcePath, JSON.stringify([
-    { company: " Example ", jobTitle: "Java Developer", location: "Kochi", url: "https://example.test/jobs/1/", experienceRequirement: " 1-2 years " },
-    { company: "Example", title: "Java Developer", location: "Kochi", url: "https://example.test/jobs/1" },
+  await fs.writeFile(sourcePath, JSON.stringify({ jobs: [
+    { platform: "linkedin", company: " Example ", jobTitle: "Java Developer", location: "Kochi", url: "https://www.linkedin.com/jobs/view/4000000301/?trk=abc", experienceRequirement: " 1-2 years " },
+    { platform: "naukri", company: "Example Pvt Ltd", title: "Java Developer", location: "Kochi", url: "https://www.naukri.com/job-listings-java-developer-example-kochi-1-to-3-years-181225900001" },
     { company: "Done Co", jobTitle: "Done Role", url: "https://example.test/jobs/9", experienceRequirement: "3+ years" },
-  ]));
+    { platform: "linkedin", company: "Moved Co", jobTitle: "Java Developer", url: "https://www.linkedin.com/jobs/view/4000000302/", detailStatus: "job_url_redirected" },
+  ] }));
   await fs.writeFile(csvPath, "url,company,jobTitle,status\nhttps://example.test/jobs/9,Done Co,Done Role,external_redirect_failed\n");
-  const payload = await collectJobs({ sourcePaths: [sourcePath], outputPath, applicationsPath: csvPath });
-  if (payload.count !== 1 || payload.removedDuplicates !== 1 || payload.removedProcessed !== 1) {
-    console.log(`FAIL collector ${payload.count} ${payload.removedDuplicates} ${payload.removedProcessed}`);
+  const payload = await collectJobs({ sourcePaths: [sourcePath], outputPath, applicationsPath: csvPath, historyPath: null });
+  const failures = [];
+  if (payload.count !== 1 || payload.removedDuplicates !== 1 || payload.removedProcessed !== 1 || payload.removedUnverified !== 1) {
+    failures.push(`counts ${payload.count} ${payload.removedDuplicates} ${payload.removedProcessed} ${payload.removedUnverified}`);
+  }
+  if (payload.jobs[0] && (payload.jobs[0].experienceRequirement !== "1-2 years" || payload.jobs[0].url !== "https://www.linkedin.com/jobs/view/4000000301" || payload.jobs[0].jobId !== "4000000301")) {
+    failures.push(`normalized ${JSON.stringify(payload.jobs[0])}`);
+  }
+  if (failures.length) {
+    failures.forEach((failure) => console.log(`FAIL ${failure}`));
     process.exitCode = 1;
     return;
   }
-  if (payload.jobs[0].experienceRequirement !== "1-2 years" || payload.jobs[0].url !== "https://example.test/jobs/1") {
-    console.log("FAIL normalized fields");
-    process.exitCode = 1;
-    return;
-  }
-  console.log("PASS collector normalizes, dedupes, and drops processed jobs");
+  console.log("PASS collector normalizes, dedupes across platforms, drops unverified and processed jobs");
   console.log("Self-check passed. No browser was opened.");
 }
 
@@ -215,10 +146,10 @@ async function main() {
     await selfCheck();
     return;
   }
-  printCollection(await collectJobs());
+  printCollection(await collectJobs({ importPaths: readImports(process.argv), retry: process.argv.includes("--retry") }));
 }
 
-module.exports = { collectJobs, loadProcessedKeys, canonicalUrl };
+module.exports = { collectJobs, normalizeJob, canonicalUrl };
 
 if (require.main === module) {
   main().catch((error) => {

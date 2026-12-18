@@ -1,6 +1,8 @@
 /**
  * Terminal matcher. Reads profile.json and data/jobs.json, applies the experience
- * hard filter from the root scorer, and writes data/shortlisted-jobs.json.
+ * and seniority hard filters from the root scorer, and writes
+ * data/shortlisted-jobs.json. Jobs whose page has not been read yet
+ * (card_only) wait for the next discovery run instead of being guessed.
  * It does not open a browser and does not change a LinkedIn profile.
  *
  *   node automation/job_matcher.js
@@ -10,6 +12,8 @@ const fs = require("fs/promises");
 const path = require("path");
 
 const { scoreJob, candidateYears, preferredPlaces } = require("../job_matcher");
+const { dedupeByKeys } = require("./lib/job_identity");
+const { JobHistory, HISTORY_PATH, UNPROCESSED_STATUSES } = require("./application/application_logger");
 
 const ROOT = path.resolve(__dirname, "..");
 const PROFILE_PATH = path.join(ROOT, "profile.json");
@@ -18,27 +22,24 @@ const JOBS_PATH = path.join(ROOT, "data", "jobs.json");
 const SHORTLIST_PATH = path.join(ROOT, "data", "shortlisted-jobs.json");
 const SHORTLIST_LIMIT = 20;
 
-function normalizeKey(value) {
-  return String(value || "").trim().replace(/\/+$/, "").toLowerCase();
+const JAVA_TITLE = /\b(java|spring|j2ee)\b/i;
+const GENERIC_SOFTWARE_TITLE = /\b(software|backend|back[- ]end|developer|programmer|sde|swe|application engineer)\b/i;
+const OTHER_FOCUS = /\b(ai|ml|machine learning|genai|llm|data|full ?stack|front[- ]?end|ui|ux|cms|wordpress|web designer|designer|python|\.net|dotnet|c#|php|node|react|angular|android|ios|flutter|test|testing|qa|devops|sre|embedded|firmware|network|salesforce|sap|mainframe)\b/i;
+
+/** The instructions.md target is Backend Java roles; other stacks are not kept. */
+function roleFit(job) {
+  const title = String(job.jobTitle || job.title || "");
+  if (JAVA_TITLE.test(title)) return { fit: true };
+  const technologies = (job.technologies || []).map((item) => String(item).toLowerCase());
+  const javaInPosting = technologies.includes("java") || technologies.includes("spring boot");
+  if (GENERIC_SOFTWARE_TITLE.test(title) && !OTHER_FOCUS.test(title) && javaInPosting) return { fit: true };
+  if (OTHER_FOCUS.test(title)) return { fit: false, reason: `Not a Backend Java role: the title is focused on ${title.match(OTHER_FOCUS)[0]}.` };
+  if (!GENERIC_SOFTWARE_TITLE.test(title)) return { fit: false, reason: "Not a Backend Java role: the title is not a software development role." };
+  return { fit: false, reason: "Not a Backend Java role: the job page does not mention Java or Spring Boot." };
 }
 
 function dedupeJobs(jobs) {
-  const seenUrls = new Set();
-  const seenRoles = new Set();
-  const unique = [];
-  let removed = 0;
-  for (const job of jobs) {
-    const url = normalizeKey(job.url);
-    const role = `${normalizeKey(job.company)}|${normalizeKey(job.jobTitle)}`;
-    if ((url && seenUrls.has(url)) || (role !== "|" && seenRoles.has(role))) {
-      removed += 1;
-      continue;
-    }
-    if (url) seenUrls.add(url);
-    if (role !== "|") seenRoles.add(role);
-    unique.push(job);
-  }
-  return { unique, removed };
+  return dedupeByKeys(jobs);
 }
 
 async function readText(filePath) {
@@ -65,17 +66,20 @@ async function buildShortlist(options = {}) {
   const jobs = Array.isArray(parsedJobs) ? parsedJobs : parsedJobs.jobs;
   if (!Array.isArray(jobs)) throw new Error("data/jobs.json must be a list of job objects");
 
-  const { unique, removed } = dedupeJobs(jobs);
+  const { unique: deduped, removed } = dedupeJobs(jobs);
+  const awaitingDetails = deduped.filter((job) => job.detailStatus === "card_only");
+  const unique = deduped.filter((job) => job.detailStatus !== "card_only");
   const years = candidateYears(profile);
   const { places, allowRemote } = preferredPlaces(instructions);
   const scored = await Promise.all(unique.map(async (job) => {
     const result = scoreJob(job, years, places, allowRemote);
+    const fit = roleFit(job);
     return {
       ...job,
-      eligibility: result.eligibility === "reject" ? "rejected" : result.eligibility,
+      eligibility: result.eligibility === "reject" || !fit.fit ? "rejected" : result.eligibility,
       experienceMatch: result.experienceMatch,
       matchScore: result.score,
-      reason: result.reason,
+      reason: fit.fit ? result.reason : `${fit.reason} ${result.reason}`,
     };
   }));
   const rejected = scored.filter((job) => job.eligibility === "rejected");
@@ -89,10 +93,22 @@ async function buildShortlist(options = {}) {
     generatedAt: new Date().toISOString(),
     rejected: rejected.length,
     duplicatesRemoved: removed,
+    awaitingDetails: awaitingDetails.length,
     jobs: shortlisted,
   };
   await fs.mkdir(path.dirname(outputPath), { recursive: true });
   await fs.writeFile(outputPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  const historyPath = options.historyPath === undefined ? HISTORY_PATH : options.historyPath;
+  if (historyPath) {
+    const history = await JobHistory.load(historyPath);
+    const listed = new Set(shortlisted);
+    for (const job of scored) {
+      const existing = history.find(job);
+      const hasOutcome = existing && !UNPROCESSED_STATUSES.has(existing.status);
+      history.upsert(job, hasOutcome ? {} : { status: listed.has(job) ? "shortlisted" : "discovered" });
+    }
+    await history.save();
+  }
   return payload;
 }
 
@@ -106,7 +122,7 @@ function compareShortlist(a, b) {
 }
 
 function printShortlist(payload) {
-  console.log(`Shortlisted ${payload.jobs.length} jobs. Rejected ${payload.rejected}. Duplicates removed ${payload.duplicatesRemoved}. Limit ${SHORTLIST_LIMIT}.`);
+  console.log(`Shortlisted ${payload.jobs.length} jobs. Rejected ${payload.rejected}. Duplicates removed ${payload.duplicatesRemoved}. Waiting for job-page details ${payload.awaitingDetails}. Limit ${SHORTLIST_LIMIT}.`);
   for (const job of payload.jobs) {
     console.log(`${String(job.matchScore).padStart(3, " ")}  ${job.eligibility.padEnd(9, " ")}  ${job.jobTitle} — ${job.company}`);
   }
@@ -146,6 +162,29 @@ async function selfCheck() {
       technologies: ["Java", "Spring Boot"],
       easyApply: false,
     },
+    {
+      company: "Lead Co",
+      jobTitle: "Senior Java Developer",
+      location: "Chennai, India",
+      url: "https://example.test/jobs/3",
+      experienceRequirement: "1-3 years",
+      technologies: ["Java", "Spring Boot"],
+    },
+    {
+      company: "Stretch Co",
+      jobTitle: "Java Backend Engineer",
+      location: "Hyderabad, India",
+      url: "https://example.test/jobs/4",
+      experienceRequirement: "2-3 years",
+      technologies: ["Java", "Spring Boot", "backend"],
+    },
+    {
+      company: "Card Co",
+      jobTitle: "Java Developer",
+      location: "Bengaluru, India",
+      url: "https://example.test/jobs/5",
+      detailStatus: "card_only",
+    },
   ];
   await fs.writeFile(jobsPath, JSON.stringify(jobs));
   const payload = await buildShortlist({
@@ -153,14 +192,20 @@ async function selfCheck() {
     outputPath,
     profilePath: PROFILE_PATH,
     instructionsPath: INSTRUCTIONS_PATH,
+    historyPath: null,
   });
   const titles = payload.jobs.map((job) => job.url);
-  if (payload.jobs.length !== 1 || payload.rejected !== 1 || payload.duplicatesRemoved !== 1) {
-    console.log(`FAIL shortlist counts ${payload.jobs.length} ${payload.rejected} ${payload.duplicatesRemoved}`);
+  if (payload.jobs.length !== 2 || payload.rejected !== 2 || payload.duplicatesRemoved !== 1 || payload.awaitingDetails !== 1) {
+    console.log(`FAIL shortlist counts ${payload.jobs.length} ${payload.rejected} ${payload.duplicatesRemoved} ${payload.awaitingDetails}`);
     process.exitCode = 1;
     return;
   }
-  if (payload.jobs[0].eligibility !== "eligible" || titles.some((url) => url.includes("/jobs/2"))) {
+  if (payload.jobs[1].eligibility !== "stretch" || !payload.jobs[1].url.endsWith("/jobs/4")) {
+    console.log("FAIL 2-3 years should be a stretch and rank after eligible jobs");
+    process.exitCode = 1;
+    return;
+  }
+  if (payload.jobs[0].eligibility !== "eligible" || titles.some((url) => url.includes("/jobs/2") || url.includes("/jobs/3"))) {
     console.log("FAIL rejected or duplicate job was shortlisted");
     process.exitCode = 1;
     return;
@@ -178,7 +223,7 @@ async function selfCheck() {
     process.exitCode = 1;
     return;
   }
-  console.log("PASS shortlist keeps one eligible job and drops the duplicate and the 10+ year role");
+  console.log("PASS shortlist keeps eligible and 2-3 year stretch jobs, drops the duplicate, the 10+ year role, and the senior title, and waits for card-only jobs");
   console.log("Self-check passed. No browser was opened.");
 }
 
@@ -191,7 +236,7 @@ async function main() {
   printShortlist(payload);
 }
 
-module.exports = { buildShortlist, dedupeJobs };
+module.exports = { buildShortlist, dedupeJobs, roleFit };
 
 if (require.main === module) {
   main().catch((error) => {

@@ -1,5 +1,6 @@
 /**
- * Browser queue for shortlisted jobs. This command does not launch a browser.
+ * Legacy shortlist preview. For real applications use npm run apply
+ * (playwright_runner.js). This command does not launch a browser.
  * A session supplies open() and openApplication(); those methods must not click
  * Submit. External pages go through external_apply.js. Forms go through
  * application_filler.js by way of reviewExternalJob().
@@ -11,8 +12,10 @@
 const fs = require("fs/promises");
 const path = require("path");
 
-const { loadCandidate, planApplication } = require("./application_filler");
+const { loadCandidate, planApplication, SELF_CHECK_INSTRUCTIONS } = require("./application_filler");
 const { detectExternalApply, reviewExternalJob, saveResult } = require("./external_apply");
+const { readApplications } = require("./application/application_logger");
+const { canonicalUrl } = require("./lib/job_identity");
 
 const ROOT = path.resolve(__dirname, "..");
 const SHORTLIST_PATH = path.join(ROOT, "data", "shortlisted-jobs.json");
@@ -32,7 +35,7 @@ function readLimit(argv) {
 }
 
 function normalizeUrl(value) {
-  return String(value || "").trim().replace(/\/+$/, "").toLowerCase();
+  return canonicalUrl(value).toLowerCase();
 }
 
 async function loadShortlist(filePath) {
@@ -42,49 +45,11 @@ async function loadShortlist(filePath) {
   return jobs;
 }
 
-function parseCsvLine(line) {
-  const cells = [];
-  let cell = "";
-  let inQuotes = false;
-  for (let i = 0; i < line.length; i += 1) {
-    const char = line[i];
-    const next = line[i + 1];
-    if (inQuotes) {
-      if (char === '"' && next === '"') {
-        cell += '"';
-        i += 1;
-      } else if (char === '"') inQuotes = false;
-      else cell += char;
-    } else if (char === '"') inQuotes = true;
-    else if (char === ",") {
-      cells.push(cell);
-      cell = "";
-    } else cell += char;
-  }
-  cells.push(cell);
-  return cells;
-}
-
 async function recordedStatuses(csvPath) {
   const statuses = new Map();
-  let text = "";
-  try {
-    text = await fs.readFile(csvPath, "utf8");
-  } catch (error) {
-    if (error.code === "ENOENT") return statuses;
-    throw error;
-  }
-  const lines = text.replace(/^\uFEFF/, "").trim().split(/\r?\n/).filter(Boolean);
-  if (lines.length < 2) return statuses;
-  const header = parseCsvLine(lines[0]).map((cell) => cell.trim());
-  const urlIndex = header.indexOf("url");
-  const statusIndex = header.indexOf("status");
-  if (urlIndex < 0 || statusIndex < 0) return statuses;
-  for (const line of lines.slice(1)) {
-    const cells = parseCsvLine(line);
-    const url = normalizeUrl(cells[urlIndex]);
-    const status = (cells[statusIndex] || "").trim();
-    if (url && status) statuses.set(url, status);
+  for (const row of await readApplications(csvPath)) {
+    const url = normalizeUrl(row.jobUrl);
+    if (url && row.status) statuses.set(url, row.status);
   }
   return statuses;
 }
@@ -200,27 +165,27 @@ async function selfCheck() {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "browser-runner-"));
   const csvPath = path.join(directory, "applications.csv");
   const logPath = path.join(directory, "external-apply.log");
-  const candidate = loadCandidate();
+  const candidate = loadCandidate({ instructionsText: SELF_CHECK_INSTRUCTIONS });
   const eligibleExternal = {
-    company: "Accenture in India",
+    company: "Example Corp",
     jobTitle: "Backend Developer - Java",
-    url: "https://www.linkedin.com/jobs/view/4469241056/",
+    url: "https://www.linkedin.com/jobs/view/4000000201/",
     eligibility: "eligible",
     matchScore: 74,
     easyApply: false,
   };
   const eligibleForm = {
-    company: "Infosys",
+    company: "Sample Systems",
     jobTitle: "Java Developer",
-    url: "https://www.linkedin.com/jobs/view/4480476028/",
+    url: "https://www.linkedin.com/jobs/view/4000000202/",
     eligibility: "eligible",
     matchScore: 97,
     easyApply: true,
   };
   const rejected = {
-    company: "IBM",
+    company: "Other Labs",
     jobTitle: "Software Developer (Java Backend)",
-    url: "https://www.linkedin.com/jobs/view/4488238521/",
+    url: "https://www.linkedin.com/jobs/view/4000000203/",
     eligibility: "reject",
     matchScore: 34,
     easyApply: false,
@@ -230,12 +195,12 @@ async function selfCheck() {
       url: eligibleExternal.url,
       text: "Responses managed off LinkedIn",
       buttons: ["Apply on company website"],
-      links: [{ text: "Apply on company website", href: "https://www.accenture.com/in-en/careers/jobsearch" }],
+      links: [{ text: "Apply on company website", href: "https://careers.example.com/in-en/careers/jobsearch" }],
     },
-    "https://www.accenture.com/in-en/careers/jobsearch": {
-      url: "https://www.accenture.com/in-en/careers/jobsearch",
-      title: "Search Jobs | Accenture",
-      text: "Search jobs at Accenture. There are currently no jobs available that match your search criteria.",
+    "https://careers.example.com/in-en/careers/jobsearch": {
+      url: "https://careers.example.com/in-en/careers/jobsearch",
+      title: "Search Jobs | Example Corp",
+      text: "Search jobs at Example Corp. There are currently no jobs available that match your search criteria.",
       listings: ["Other Role", "Another Role"],
       fields: [{ label: "Email", type: "email" }],
     },
@@ -246,7 +211,7 @@ async function selfCheck() {
     },
   };
   const formPage = {
-    url: "https://www.linkedin.com/jobs/view/4480476028/apply",
+    url: "https://www.linkedin.com/jobs/view/4000000202/apply",
     title: "Application",
     stage: "application",
     text: "Application form",

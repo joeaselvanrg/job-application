@@ -2,9 +2,11 @@
  * Plan how to fill an application form. This file does not open a browser,
  * does not log in, and does not submit an application.
  *
- * The Cursor browser session is the driver. It reads the page, passes a
- * snapshot here, and may apply only the fill, select, and upload actions
- * in the returned plan. A stop entry ends the run.
+ * application/application_engine.js reads the page, passes a snapshot here,
+ * and applies only the fill, select, and upload actions in the returned plan.
+ * Any stop entry pauses the run for the user; a value the site already
+ * filled is kept and listed for review; an unknown optional field is skipped.
+ * Consent, passwords, and resume choices are never relaxed.
  *
  * Screening questions match by meaning only when that meaning is unambiguous.
  * Salary, notice period, sponsorship, visa status, and relocation are answered
@@ -20,6 +22,7 @@ const path = require("path");
 const ROOT = path.resolve(__dirname, "..");
 const PROFILE_PATH = path.join(ROOT, "profile.json");
 const INSTRUCTIONS_PATH = path.join(ROOT, "instructions.md");
+const LOCAL_INSTRUCTIONS_PATH = path.join(ROOT, "instructions.local.md");
 const RESUME_CANDIDATES = ["resume.pdf", "resume.pdf.pdf"];
 
 const SUBMIT_BUTTONS = /^(submit|submit application|send application|apply|easy apply|review and submit|finish|finish application)$/;
@@ -36,7 +39,20 @@ const SECURITY_TEXT = [
   "two factor",
   "multi-factor",
   "authenticator app",
+  "additional verification required",
+  "checking your browser",
+  "verifying you are human",
 ];
+
+/** Fixed instructions for self-checks and tests, so saved answers never change their outcome. */
+const SELF_CHECK_INSTRUCTIONS = [
+  "Resume file: resume.pdf",
+  "Saved resume name: joeaselvan_resume.pdf",
+  "First name: Joea",
+  "Last name: Selvan",
+  "Location: Trivandrum, Kerala, India",
+  "",
+].join("\n");
 
 function readText(filePath) {
   return fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : "";
@@ -86,9 +102,10 @@ function instructionValue(entries, keys) {
   return null;
 }
 
-function resolveResume() {
-  for (const name of RESUME_CANDIDATES) {
-    const fullPath = path.join(ROOT, name);
+function resolveResume(configured) {
+  const names = configured ? [configured] : RESUME_CANDIDATES;
+  for (const name of names) {
+    const fullPath = path.isAbsolute(name) ? name : path.join(ROOT, name);
     if (fs.existsSync(fullPath)) return fullPath;
   }
   return null;
@@ -113,19 +130,25 @@ function experienceNumber(text) {
 
 function loadCandidate(options = {}) {
   const profile = JSON.parse(fs.readFileSync(options.profilePath || PROFILE_PATH, "utf8"));
-  const instructions = parseInstructions(
-    options.instructionsText != null ? options.instructionsText : readText(options.instructionsPath || INSTRUCTIONS_PATH)
-  );
+  const instructionsText = options.instructionsText != null
+    ? options.instructionsText
+    : options.instructionsPath
+      ? readText(options.instructionsPath)
+      : `${readText(INSTRUCTIONS_PATH)}\n${readText(LOCAL_INSTRUCTIONS_PATH)}`;
+  const instructions = parseInstructions(instructionsText);
   const personal = profile.personal || {};
   const professional = profile.professional || {};
   const links = profile.links || {};
   const education = latestEducation(profile);
   const educationRow = education.row;
   const experienceText = professional.totalProfessionalExperience || null;
+  const configuredResume = instructionValue(instructions, ["resume file"]);
   return {
     profile,
     instructions,
-    resumePath: options.resumePath === undefined ? resolveResume() : options.resumePath,
+    resumePath: options.resumePath === undefined ? resolveResume(configuredResume) : options.resumePath,
+    configuredResume,
+    savedResumeName: instructionValue(instructions, ["saved resume name"]),
     educationAmbiguous: education.ambiguous,
     answers: {
       fullName: personal.fullName || null,
@@ -157,7 +180,7 @@ function isSecurityPage(page) {
   if ((page.fields || []).some((field) => field.type === "password")) {
     return "The page asks for a password or login. Login fields are not filled.";
   }
-  const text = pageText(page);
+  const text = pageText(page).replace(/(this site is )?protected by recaptcha( and the google privacy policy and terms of service apply)?/g, " ");
   const hit = SECURITY_TEXT.find((phrase) => text.includes(phrase));
   if (hit) return `The page contains a security check (${hit}). It was not bypassed.`;
   return null;
@@ -244,7 +267,7 @@ function catalogDecision(field, candidate) {
     { id: "fullName", phrases: ["full name", "legal name", "your name", "name"], key: "fullName" },
     { id: "email", phrases: ["email", "e mail", "email address"], key: "email" },
     { id: "phone", phrases: ["phone", "mobile", "phone number", "mobile number", "mobile phone", "mobile phone number", "contact number", "telephone"], key: "phone" },
-    { id: "location", phrases: ["location", "current location", "city", "current city"], key: "location" },
+    { id: "location", phrases: ["location", "current location", "city", "current city", "where are you located", "where are you currently located", "where are you based", "what is your current location", "your current location", "which city are you located in", "which city do you live in"], key: "location" },
     { id: "currentCompany", phrases: ["current company", "current company name", "current employer", "present company", "present employer"], key: "currentCompany" },
     { id: "currentJobTitle", phrases: ["current job title", "current title", "current position", "present title"], key: "currentJobTitle" },
     { id: "experience", phrases: ["years of experience", "total experience", "total years of experience", "overall experience"], key: "experienceText" },
@@ -330,8 +353,10 @@ function resumeDecision(field, candidate) {
   if (labelIs(label, ["cover letter"])) {
     return stopDecision(field, "A cover letter is not available.");
   }
-  if (!labelIs(label, ["resume", "upload resume", "resume upload", "cv", "curriculum vitae"])) return null;
-  if (!candidate.resumePath) return stopDecision(field, "No resume file was found. Expected resume.pdf.");
+  if (!labelIs(label, RESUME_LABELS)) return null;
+  if (!candidate.resumePath) {
+    return stopDecision(field, `No resume file was found. Expected ${candidate.configuredResume || "resume.pdf"} (instructions.md "Resume file").`);
+  }
   return {
     action: "upload",
     field,
@@ -340,11 +365,46 @@ function resumeDecision(field, candidate) {
   };
 }
 
+const RESUME_LABELS = [
+  "resume", "upload resume", "resume upload", "cv", "curriculum vitae", "resume cv", "cv resume",
+  "resume or cv", "upload your resume", "upload cv", "upload your cv", "attach resume",
+  "attach your resume", "attach resume cv", "upload resume cv", "resume curriculum vitae",
+];
+const FILE_NAME = /[^\s/\\:|,()]+\.(pdf|docx?|rtf|odt|txt)\b/gi;
+
+function fileNamesIn(text) {
+  return (String(text || "").match(FILE_NAME) || []).map((name) => name.toLowerCase());
+}
+
+/**
+ * A choice between previously uploaded resumes (LinkedIn Easy Apply and
+ * similar). Only the saved resume whose filename is exactly the configured
+ * "Saved resume name" is chosen; anything else stops and asks.
+ */
+function resumeChoiceDecision(field, candidate) {
+  if (!["radio", "select", "checkbox"].includes(field.type)) return null;
+  const options = optionLabels(field).filter((option) => fileNamesIn(option).length);
+  if (!options.length) return null;
+  const name = String(candidate.savedResumeName || "").trim().toLowerCase();
+  const extra = { kind: "resume_selection", never: true, options };
+  if (!name) {
+    return stopDecision(field, `Saved resumes are offered (${options.join(", ")}) but instructions.md has no "Saved resume name". None was picked.`, extra);
+  }
+  const matches = options.filter((option) => fileNamesIn(option).includes(name));
+  if (matches.length === 1) {
+    return { action: "select", field, value: matches[0], resumeChoice: true, reason: `Saved resume ${candidate.savedResumeName} (exact filename match).` };
+  }
+  return stopDecision(field, matches.length
+    ? `${matches.length} saved resumes are named ${candidate.savedResumeName}; it is not clear which one to use.`
+    : `The saved resume ${candidate.savedResumeName} is not among the offered resumes (${options.join(", ")}).`, extra);
+}
+
 function consentDecision(field) {
   const label = normalize(field.label);
-  const consent = ["i agree", "terms", "privacy", "consent", "i certify", "i acknowledge"].some((phrase) => hasPhrase(label, phrase) || label.startsWith(phrase));
+  const consent = ["i agree", "terms", "privacy", "consent", "i certify", "i acknowledge", "i confirm", "i declare", "declaration", "i hereby", "i authorize", "i authorise"]
+    .some((phrase) => hasPhrase(label, phrase) || label.startsWith(phrase));
   if (!consent) return null;
-  return stopDecision(field, "Consent is not recorded in profile.json. It was not checked.");
+  return stopDecision(field, "Consent and legal declarations are never ticked automatically. Decide this one yourself.", { kind: "consent", never: true });
 }
 
 const EXPERIENCE_ALLOWED = new Set([
@@ -488,7 +548,9 @@ function instructionDecision(field, candidate) {
   const label = cleanLabel(field.label);
   if (!label || !candidate.instructions.has(label)) return null;
   if (field.type === "select" || field.type === "radio" || field.type === "checkbox") {
-    const hits = matchingOptions(optionLabels(field), [candidate.instructions.get(label)]);
+    const stored = normalize(candidate.instructions.get(label));
+    const exact = optionLabels(field).filter((option) => normalize(option) === stored);
+    const hits = exact.length === 1 ? exact : matchingOptions(optionLabels(field), [candidate.instructions.get(label)]);
     if (hits.length !== 1) {
       return stopDecision(field, "instructions.md has an answer, but no single option matches it.");
     }
@@ -507,8 +569,29 @@ function missingDecision(field, reason) {
   return stopDecision(field, reason);
 }
 
-function stopDecision(field, reason) {
-  return { action: "stop", field, value: null, reason };
+function stopDecision(field, reason, extra = {}) {
+  return { action: "stop", field, value: null, reason, ...extra };
+}
+
+function prefilledValue(field) {
+  if (!field) return "";
+  if (field.type === "checkbox" && field.checked !== undefined) return field.checked ? String(field.value || "checked") : "";
+  return String(field.value || "").trim();
+}
+
+/**
+ * Softens a stop when that is safe: a value the site already filled is kept
+ * (and listed for review at approval), and an unknown optional field is
+ * skipped. Stops marked never (consent, password, resume choice) stay stops.
+ */
+function relaxDecision(decision, field) {
+  if (!decision || decision.action !== "stop" || decision.never) return decision;
+  const existing = prefilledValue(field);
+  if (existing) {
+    return { action: "keep", field, value: existing, verify: true, reason: `Already filled by the site; kept for your review. (${decision.reason})` };
+  }
+  if (field && field.required === false) return { action: "skip", field, value: null, reason: `Optional. ${decision.reason}` };
+  return decision;
 }
 
 function decideField(field, candidate) {
@@ -519,10 +602,12 @@ function decideField(field, candidate) {
     return { action: "skip", field, value: null, reason: "Hidden field." };
   }
   if (field.type === "password") {
-    return stopDecision(field, "Password fields are never filled.");
+    return stopDecision(field, "Password fields are never filled.", { kind: "password", never: true });
   }
   const consent = consentDecision(field);
   if (consent) return consent;
+  const resumeChoice = resumeChoiceDecision(field, candidate);
+  if (resumeChoice) return resumeChoice;
   const resume = resumeDecision(field, candidate);
   if (resume) return resume;
   const country = countryCodeDecision(field, candidate);
@@ -540,7 +625,23 @@ function logDecision(decision) {
   const label = decision.field?.label || "(unlabeled)";
   if (decision.action === "stop") return `[stop] ${label} — ${decision.reason}`;
   if (decision.action === "skip") return `[skipped] ${label} — ${decision.reason}`;
+  if (decision.action === "keep") return `[kept] ${label} = ${decision.value} — ${decision.reason}`;
   return `[selected] ${label} = ${decision.value} — ${decision.reason}`;
+}
+
+function answerEntry(decision) {
+  const value = decision.value == null ? "" : String(decision.value);
+  return {
+    label: decision.field?.label || "(unlabeled)",
+    type: decision.field?.type || "",
+    required: decision.field?.required !== false,
+    action: decision.action,
+    value,
+    display: decision.action === "upload" ? path.basename(value) : value,
+    reason: decision.reason,
+    verify: Boolean(decision.verify),
+    kind: decision.kind || null,
+  };
 }
 
 function planApplication(input) {
@@ -548,12 +649,16 @@ function planApplication(input) {
   const candidate = input.candidate || loadCandidate();
   const logs = [];
   const actions = [];
+  const answers = [];
+  const stops = [];
   const finish = (status, stop) => ({
     status,
     stopped: status !== "ready",
     submitBlocked: true,
     logs,
     actions,
+    answers,
+    stops,
     stop,
   });
 
@@ -583,16 +688,38 @@ function planApplication(input) {
 
   for (const field of page.fields || []) {
     logs.push(`[detected] ${field.label || "(unlabeled)"} (${field.type || "text"})`);
-    const decision = decideField(field, candidate);
+    const decision = relaxDecision(decideField(field, candidate), field);
     logs.push(logDecision(decision));
-    if (decision.action === "stop") {
-      return finish("stopped", { field: decision.field?.label || null, reason: decision.reason });
+    answers.push(answerEntry(decision));
+    if (decision.action === "stop") stops.push(decision);
+    else if (decision.action !== "skip") actions.push(decision);
+  }
+
+  const savedName = String(candidate.savedResumeName || "").toLowerCase();
+  const savedResumeShown = savedName && String(page.text || "").toLowerCase().includes(savedName);
+  if (actions.some((action) => action.resumeChoice) || (input.preferSavedResume !== false && savedResumeShown)) {
+    for (let index = actions.length - 1; index >= 0; index -= 1) {
+      if (actions[index].action !== "upload") continue;
+      logs.push(`[skipped] ${actions[index].field.label} — the saved resume ${candidate.savedResumeName} is used instead of uploading`);
+      const entry = answers.find((answer) => answer.label === actions[index].field.label && answer.action === "upload");
+      if (entry) Object.assign(entry, { action: "skip", reason: `Saved resume ${candidate.savedResumeName} is used instead.` });
+      actions.splice(index, 1);
     }
-    if (decision.action !== "skip") actions.push(decision);
+  }
+
+  if (stops.length) {
+    const first = stops[0];
+    logs.push(`[stop] ${stops.length} question(s) need your answer. Nothing was submitted.`);
+    return finish("stopped", {
+      field: first.field?.label || null,
+      reason: first.reason,
+      kind: first.kind || "question",
+      options: first.options || optionLabels(first.field || {}),
+    });
   }
 
   const submit = (page.buttons || []).find((label) => SUBMIT_BUTTONS.test(normalize(label)));
-  if (submit) logs.push(`[skipped] ${submit} — applications are never submitted`);
+  if (submit) logs.push(`[skipped] ${submit} — applications are never submitted without approval`);
   logs.push("[stop] The detected fields are planned. Review/Submit was not clicked.");
   return finish("ready", null);
 }
@@ -600,6 +727,7 @@ function planApplication(input) {
 function printCandidate(candidate) {
   console.log("Application filler answer sheet");
   console.log(`Resume: ${candidate.resumePath || "not found"}`);
+  console.log(`Saved resume name: ${candidate.savedResumeName || "(not configured)"}`);
   const rows = [
     ["Full name", candidate.answers.fullName],
     ["First name", candidate.answers.firstName],
@@ -632,6 +760,7 @@ function selfCheck() {
   const withName = loadCandidate({
     instructionsText: "First name: Joea\nLast name: Selvan\nPreferred locations: Kochi\n",
   });
+  const savedResume = loadCandidate({ instructionsText: "Saved resume name: joeaselvan_resume.pdf\n" });
   const field = (label, type, extra = {}) => ({ label, type, required: true, ...extra });
   const cases = [
     {
@@ -713,9 +842,9 @@ function selfCheck() {
       name: "does not treat a company job search as an application",
       candidate,
       page: {
-        url: "https://www.accenture.com/in-en/careers/jobsearch",
-        title: "Search Jobs | Accenture",
-        text: "Search jobs at Accenture. Access Application. There are currently no jobs available that match your search criteria.",
+        url: "https://careers.example.com/in-en/careers/jobsearch",
+        title: "Search Jobs | Example Corp",
+        text: "Search jobs at Example Corp. Access Application. There are currently no jobs available that match your search criteria.",
         buttons: ["Accept All Cookies"],
         listings: ["Lead Backend Developer - Node.js", "Senior Lead- Java"],
         fields: [field("Email", "email")],
@@ -802,6 +931,66 @@ function selfCheck() {
       expectStatus: "stopped",
       expectStop: "Are you authorized to work in India?",
     },
+    {
+      name: "selects the saved resume with the exact configured filename",
+      candidate: savedResume,
+      page: applicationPage([
+        field("Resume", "radio", { options: ["joeaselvan_resume.pdf Last used on 12/10/2026", "old_cv.pdf Uploaded 01/02/2025"] }),
+        field("Upload resume", "file"),
+      ]),
+      expectStatus: "ready",
+      expectActions: ["select"],
+      expectValues: ["joeaselvan_resume.pdf Last used on 12/10/2026"],
+    },
+    {
+      name: "stops when two saved resumes share the configured name",
+      candidate: savedResume,
+      page: applicationPage([field("Resume", "radio", { options: ["joeaselvan_resume.pdf Last used on 12/10/2026", "joeaselvan_resume.pdf Uploaded 03/03/2026"] })]),
+      expectStatus: "stopped",
+      expectStop: "Resume",
+      expectKind: "resume_selection",
+    },
+    {
+      name: "stops when the configured saved resume is not offered",
+      candidate: savedResume,
+      page: applicationPage([field("Resume", "radio", { options: ["old_cv.pdf", "resume_2024.pdf"], required: false })]),
+      expectStatus: "stopped",
+      expectKind: "resume_selection",
+    },
+    {
+      name: "never picks a saved resume when no name is configured",
+      candidate,
+      page: applicationPage([field("Resume", "radio", { options: ["a.pdf", "b.pdf"] })]),
+      expectStatus: "stopped",
+      expectKind: "resume_selection",
+    },
+    {
+      name: "keeps a value the site already filled and flags it",
+      candidate,
+      page: applicationPage([field("Email", "email"), field("Portfolio website", "text", { value: "https://example.dev" })]),
+      expectStatus: "ready",
+      expectActions: ["fill", "keep"],
+    },
+    {
+      name: "never keeps a pre-ticked consent box",
+      candidate,
+      page: applicationPage([field("I agree to the terms and privacy policy", "checkbox", { checked: true, value: "I agree" })]),
+      expectStatus: "stopped",
+      expectKind: "consent",
+    },
+    {
+      name: "skips an unknown optional question",
+      candidate,
+      page: applicationPage([field("Email", "email"), field("How did you hear about us?", "text", { required: false })]),
+      expectStatus: "ready",
+      expectActions: ["fill"],
+    },
+    {
+      name: "a reCAPTCHA footer is not a security stop",
+      candidate,
+      page: { ...applicationPage([field("Email", "email")]), text: "Application form. This site is protected by reCAPTCHA and the Google Privacy Policy and Terms of Service apply." },
+      expectStatus: "ready",
+    },
   ];
 
   let failed = 0;
@@ -819,6 +1008,7 @@ function selfCheck() {
       problems.push(`values ${plan.actions.map((action) => action.value).join(" | ")}`);
     }
     if (test.expectStop && plan.stop?.field !== test.expectStop) problems.push(`stop ${plan.stop?.field}`);
+    if (test.expectKind && plan.stop?.kind !== test.expectKind) problems.push(`stop kind ${plan.stop?.kind}`);
     if (problems.length) {
       failed += 1;
       console.log(`FAIL ${test.name}: ${problems.join("; ")}`);
@@ -865,10 +1055,18 @@ function main() {
 }
 
 module.exports = {
+  SUBMIT_BUTTONS,
+  SELF_CHECK_INSTRUCTIONS,
+  LOCAL_INSTRUCTIONS_PATH,
   loadCandidate,
   planApplication,
   decideField,
+  relaxDecision,
+  prefilledValue,
   isCompanyJobSearch,
+  normalize,
+  cleanLabel,
+  optionLabels,
 };
 
 if (require.main === module) main();

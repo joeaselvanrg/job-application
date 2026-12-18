@@ -161,7 +161,7 @@ function applicationStatus(job, applications) {
   const company = String(job.company || "").trim().toLowerCase();
   const title = String(job.jobTitle || "").trim().toLowerCase();
   for (const row of applications) {
-    const rowUrl = String(row.url || "").trim().replace(/\/+$/, "").toLowerCase();
+    const rowUrl = String(row.jobUrl || row.url || "").trim().replace(/\/+$/, "").toLowerCase();
     const rowCompany = String(row.company || "").trim().toLowerCase();
     const rowTitle = String(row.jobTitle || row.job_title || "").trim().toLowerCase();
     const rowStatus = String(row.status || "").trim();
@@ -268,6 +268,18 @@ function experienceGate(requirement) {
     eligibility: "reject",
     experienceMatch: false,
     note: `Experience requirement ${window} starts at ${minimum} years, so it is not recommended.`,
+  };
+}
+
+const SENIOR_TITLE = /\b(senior|sr|lead|principal|staff|architect|manager|head|director|vp|vice president)\b/i;
+
+function seniorityGate(title) {
+  const match = String(title || "").match(SENIOR_TITLE);
+  if (!match) return null;
+  return {
+    eligibility: "reject",
+    experienceMatch: false,
+    note: `Title says "${match[0]}", which is above the 1+ year profile.`,
   };
 }
 
@@ -413,7 +425,8 @@ function scoreJob(job, years, places, allowRemote) {
     raw += points;
     parts.push(`${label} ${points}/${maximum}: ${note}`);
   }
-  const gate = experienceGate(job.experienceRequirement || "");
+  const experience = experienceGate(job.experienceRequirement || "");
+  const gate = experience.eligibility === "reject" ? experience : seniorityGate(title) || experience;
   const score = applyExperienceGate(raw, gate.eligibility);
   let band = "Not recommended, regardless of the technology match.";
   if (gate.eligibility === "eligible") {
@@ -459,6 +472,8 @@ module.exports = {
   scoreJob,
   candidateYears,
   preferredPlaces,
+  experienceGate,
+  seniorityGate,
 };
 
 if (require.main === module) main();

@@ -14,12 +14,14 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 
-const { loadCandidate, planApplication, isCompanyJobSearch } = require("./application_filler");
+const { loadCandidate, planApplication, isCompanyJobSearch, SELF_CHECK_INSTRUCTIONS } = require("./application_filler");
+const { parseCsv, toCsv } = require("./lib/csv");
+const { canonicalUrl, jobKeys } = require("./lib/job_identity");
 
 const ROOT = path.resolve(__dirname, "..");
 const APPLICATIONS_PATH = path.join(ROOT, "applications.csv");
 const LOG_PATH = path.join(ROOT, "logs", "external-apply.log");
-const CSV_HEADER = ["url", "company", "jobTitle", "status", "finalUrl", "reason"];
+const BENIGN_CAPTCHA_TEXT = /(this site is )?protected by recaptcha[^.\n]*\.?|recaptcha (privacy|terms)[^.\n]*/g;
 
 const CAPTCHA_TEXT = [
   "captcha",
@@ -34,6 +36,9 @@ const CAPTCHA_TEXT = [
   "two factor",
   "multi-factor",
   "authenticator app",
+  "additional verification required",
+  "checking your browser",
+  "verifying you are human",
 ];
 
 const EXPIRED_TEXT = [
@@ -79,7 +84,7 @@ function detectExternalApply(page) {
 }
 
 function isCaptcha(page) {
-  const blob = pageBlob(page);
+  const blob = pageBlob(page).replace(BENIGN_CAPTCHA_TEXT, " ");
   return CAPTCHA_TEXT.find((phrase) => blob.includes(phrase)) || null;
 }
 
@@ -121,10 +126,10 @@ function isSpecificJobPage(page) {
   const url = String(page.url || "").toLowerCase();
   const blob = pageBlob(page);
   const listings = page.listings || [];
-  if (listings.length > 1) return false;
-  const jobUrl = /jobdetails|\/job\/|\/jobs\/view\/|requisition|jobid=|\/careers\/job\b/.test(url);
+  const jobUrl = /jobdetails|\/job\/|\/jobs\/view\/|\/jobs\/\d+|requisition|jobid=|gh_jid=|\/careers\/job\b|lever\.co\/[^/]+\/[0-9a-f-]{36}|ashbyhq\.com\/[^/]+\/[0-9a-f-]{36}/.test(url);
+  if (page.jobTitle || jobUrl) return true;
   const describesJob = /about the job|job description|responsibilities|qualifications/.test(blob);
-  return Boolean(page.jobTitle) || jobUrl || describesJob;
+  return describesJob && listings.length <= 1;
 }
 
 function classifyDestination(page) {
@@ -225,83 +230,39 @@ function reviewShortlist(items, options = {}) {
   return results;
 }
 
-function csvCell(value) {
-  const text = String(value ?? "");
-  if (/[",\n]/.test(text)) return `"${text.replace(/"/g, '""')}"`;
-  return text;
-}
-
 function readCsv(filePath) {
-  if (!fs.existsSync(filePath)) return [];
-  const text = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "").trim();
-  if (!text) return [];
-  const lines = [];
-  let row = [];
-  let cell = "";
-  let inQuotes = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const char = text[i];
-    const next = text[i + 1];
-    if (inQuotes) {
-      if (char === '"' && next === '"') {
-        cell += '"';
-        i += 1;
-      } else if (char === '"') inQuotes = false;
-      else cell += char;
-    } else if (char === '"') inQuotes = true;
-    else if (char === ",") {
-      row.push(cell);
-      cell = "";
-    } else if (char === "\n") {
-      row.push(cell);
-      lines.push(row);
-      row = [];
-      cell = "";
-    } else if (char !== "\r") cell += char;
-  }
-  if (cell.length || row.length) {
-    row.push(cell);
-    lines.push(row);
-  }
-  const filled = lines.filter((item) => item.some((value) => String(value).trim()));
-  if (filled.length < 2) return [];
-  const header = filled[0].map((value) => value.trim());
-  return filled.slice(1).map((item) => {
-    const record = {};
-    header.forEach((key, index) => {
-      record[key] = (item[index] || "").trim();
-    });
-    return record;
-  });
+  return fs.existsSync(filePath) ? parseCsv(fs.readFileSync(filePath, "utf8")) : [];
 }
 
 function saveResult(outcome, options = {}) {
+  const { CSV_HEADER, normalizeRow } = require("./application/application_logger");
   const csvPath = options.csvPath || APPLICATIONS_PATH;
   const logPath = options.logPath || LOG_PATH;
   const job = outcome.job || {};
-  const row = {
-    url: job.url || "",
-    company: job.company || "",
-    jobTitle: job.jobTitle || "",
+  const row = normalizeRow({
+    timestamp: new Date().toISOString(),
+    platform: job.platform,
+    company: job.company,
+    jobTitle: job.jobTitle,
+    jobId: job.jobId,
+    jobUrl: canonicalUrl(job.url || job.jobUrl || ""),
+    location: job.location,
+    applicationType: "external",
     status: outcome.result,
-    finalUrl: outcome.finalUrl || "",
-    reason: outcome.reason || "",
-  };
-  const rows = readCsv(csvPath);
-  const key = row.url.replace(/\/+$/, "").toLowerCase();
-  const index = rows.findIndex((item) => String(item.url || "").replace(/\/+$/, "").toLowerCase() === key && key);
-  if (index >= 0) rows[index] = { ...rows[index], ...row };
+    finalUrl: outcome.finalUrl,
+    reason: outcome.reason,
+  });
+  const rows = readCsv(csvPath).map(normalizeRow);
+  const keys = jobKeys({ ...row, url: row.jobUrl }).filter((key) => !key.startsWith("role:"));
+  const index = keys.length ? rows.findIndex((item) => jobKeys({ ...item, url: item.jobUrl }).some((key) => keys.includes(key))) : -1;
+  if (index >= 0) rows[index] = { ...rows[index], ...Object.fromEntries(Object.entries(row).filter(([, value]) => value !== "")) };
   else rows.push(row);
-  const body = [
-    CSV_HEADER.join(","),
-    ...rows.map((item) => CSV_HEADER.map((column) => csvCell(item[column])).join(",")),
-  ].join("\n");
   fs.mkdirSync(path.dirname(csvPath), { recursive: true });
-  fs.writeFileSync(csvPath, `${body}\n`, "utf8");
+  fs.writeFileSync(csvPath, `${toCsv(CSV_HEADER, rows)}\n`, "utf8");
   fs.mkdirSync(path.dirname(logPath), { recursive: true });
   fs.appendFileSync(
     logPath,
-    `${new Date().toISOString()} ${row.status} ${row.finalUrl} ${row.url} ${row.reason}\n`,
+    `${row.timestamp} ${row.status} ${row.finalUrl} ${row.jobUrl} ${row.reason}\n`,
     "utf8"
   );
   return row;
@@ -309,19 +270,19 @@ function saveResult(outcome, options = {}) {
 
 function selfCheck() {
   const beforeCsv = fs.existsSync(APPLICATIONS_PATH) ? fs.readFileSync(APPLICATIONS_PATH, "utf8") : null;
-  const candidate = loadCandidate();
+  const candidate = loadCandidate({ instructionsText: SELF_CHECK_INSTRUCTIONS });
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "external-apply-"));
   const csvPath = path.join(directory, "applications.csv");
   const logPath = path.join(directory, "external-apply.log");
   const linkedIn = {
     text: "Responses managed off LinkedIn",
     buttons: ["Apply on company website"],
-    links: [{ text: "Apply on company website", href: "https://www.accenture.com/in-en/careers/jobdetails?id=R00357529_en" }],
+    links: [{ text: "Apply on company website", href: "https://careers.example.com/in-en/careers/jobdetails?id=R0001_en" }],
   };
   const searchPage = {
-    url: "https://www.accenture.com/in-en/careers/jobsearch",
-    title: "Search Jobs | Accenture",
-    text: "Search jobs at Accenture. Access Application. There are currently no jobs available that match your search criteria.",
+    url: "https://careers.example.com/in-en/careers/jobsearch",
+    title: "Search Jobs | Example Corp",
+    text: "Search jobs at Example Corp. Access Application. There are currently no jobs available that match your search criteria.",
     buttons: ["Accept All Cookies", "Reject All", "Lead Backend Developer - Node.js"],
     listings: ["Lead Backend Developer - Node.js", "Senior Lead- Java"],
     fields: [{ label: "Find your next opportunity", type: "text" }, { label: "Email", type: "email" }],
@@ -353,6 +314,8 @@ function selfCheck() {
     ["company job search", searchPage, "external_redirect_failed"],
     ["login", { url: "https://jobs.example.com/login", title: "Sign in", text: "Sign in to your account", fields: [{ label: "Password", type: "password" }] }, "login_required"],
     ["captcha", { url: "https://jobs.example.com/apply/1", title: "Verify", text: "Please complete the reCAPTCHA", fields: [] }, "captcha_detected"],
+    ["recaptcha footer is not a challenge", { url: "https://boards.greenhouse.io/example/jobs/7001", title: "Backend Developer", jobTitle: "Backend Developer", text: "Backend Developer. This site is protected by reCAPTCHA and the Google Privacy Policy and Terms of Service apply.", fields: [], listings: [] }, "job_page_found"],
+    ["lever job page", { url: "https://jobs.lever.co/example/0a1b2c3d-1111-2222-3333-444455556666", title: "Example - Java Developer", text: "Java Developer. Apply for this job.", fields: [], listings: ["Java Developer", "Benefits"] }, "job_page_found"],
     ["expired", { url: "https://jobs.example.com/job/9", title: "Job", text: "This job is no longer available.", fields: [] }, "job_expired"],
     ["unrelated", { url: "https://example.com/about", title: "About us", text: "We build software.", fields: [] }, "unrelated_page"],
     ["specific job without a form", { url: "https://jobs.example.com/jobdetails?id=1", title: "Backend Developer", jobTitle: "Backend Developer", text: "About the job. Responsibilities.", fields: [], listings: [] }, "job_page_found"],
@@ -360,7 +323,7 @@ function selfCheck() {
   let failed = 0;
   for (const [name, destinationPage, expected] of cases) {
     const outcome = reviewExternalJob({
-      job: { url: "https://www.linkedin.com/jobs/view/1/", company: "Example", jobTitle: name },
+      job: { url: "https://www.linkedin.com/jobs/view/4000000100/", company: "Example", jobTitle: name },
       linkedInPage: linkedIn,
       destinationPage,
       candidate,
@@ -374,7 +337,7 @@ function selfCheck() {
   }
 
   const filled = reviewExternalJob({
-    job: { url: "https://www.linkedin.com/jobs/view/2/", company: "Example", jobTitle: "Form" },
+    job: { url: "https://www.linkedin.com/jobs/view/4000000102/", company: "Example", jobTitle: "Form" },
     linkedInPage: linkedIn,
     destinationPage: formPage,
     candidate,
@@ -389,17 +352,17 @@ function selfCheck() {
 
   const results = reviewShortlist([
     {
-      job: { url: "https://www.linkedin.com/jobs/view/4469241056/", company: "Accenture in India", jobTitle: "Backend Developer - Java" },
+      job: { url: "https://www.linkedin.com/jobs/view/4000000101/", company: "Example Corp", jobTitle: "Backend Developer - Java" },
       linkedInPage: linkedIn,
       destinationPage: searchPage,
     },
     {
-      job: { url: "https://www.linkedin.com/jobs/view/2/", company: "Example", jobTitle: "Form" },
+      job: { url: "https://www.linkedin.com/jobs/view/4000000102/", company: "Example", jobTitle: "Form" },
       linkedInPage: linkedIn,
       destinationPage: unknownPage,
     },
     {
-      job: { url: "https://www.linkedin.com/jobs/view/3/", company: "Later", jobTitle: "Should not run" },
+      job: { url: "https://www.linkedin.com/jobs/view/4000000103/", company: "Later", jobTitle: "Should not run" },
       linkedInPage: linkedIn,
       destinationPage: formPage,
     },

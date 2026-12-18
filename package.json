@@ -2,8 +2,15 @@
   "name": "job-application-automation",
   "private": true,
   "scripts": {
+    "login": "node automation/browser/session_manager.js",
+    "sessions": "node automation/browser/session_manager.js --status",
+    "criteria": "node automation/discovery/search_queries.js",
+    "answers": "node automation/application/answer_store.js",
+    "discover": "node automation/discovery/job_search.js",
+    "match": "node automation/match.js",
+    "apply": "node automation/playwright_runner.js",
     "pipeline": "node automation/pipeline.js",
-    "login": "node automation/playwright_runner.js --login",
+    "test": "node automation/tests/run_all.js",
     "browser": "node automation/playwright_runner.js --limit 1"
   },
   "dependencies": {
