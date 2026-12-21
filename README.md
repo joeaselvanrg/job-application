@@ -63,8 +63,18 @@ Every adapter implements `authenticate`, `searchJobs`, `extractJobDetails`, `ide
 - Before anything is clicked, the job page is checked against the queued job: job ID, title and company. A redirect to `/mynetwork/`, `/feed/`, `/jobs/search/` or any other non-job page is recorded as `job_url_redirected`, together with the final URL. Nothing is clicked, and no other job is chosen in its place.
 - Salary, notice period, visa or sponsorship, work authorization, relocation, years in a specific technology, and consent or legal declarations are never invented. A required question without a stated answer stops the application. Optional unknown questions are left blank.
 - The final Submit is clicked only after you type `SUBMIT` at the review prompt, which shows the company, title, URL, every answer, unanswered questions and the resume. `MANUAL` lets you submit in the browser yourself; `SKIP` leaves it. With no terminal attached, the result is `approval_pending`.
-- An application is recorded as `submitted` only when the platform shows a confirmation. Otherwise it is recorded as `submission_unconfirmed`.
+- An application is recorded as `submitted` only when the platform shows a confirmation. Otherwise it is recorded as `submission_unconfirmed`. Naukri's redirect to its result page counts as a confirmation only when it reports success for that job ID.
+- After a confirmed application the run goes to the next queued job by itself (use `--limit N` for more than one). When a job needs you, the browser stays open: press Enter in the terminal for the next job, or type STOP.
 
 ## Tracking
 
 `applications.csv` has the columns Platform, Company, Job title, Job ID, Job URL, Location, Experience requirement, Match score, Application type, Application status, Date discovered, Date applied, Final URL and Failure reason. Rows in the old format are migrated automatically. `data/job-history.json` records every job seen, keyed by platform job ID, canonical URL, and company plus title. A job applied to on one platform is therefore not applied to again on another.
+
+## Company-site applications ("Apply on company site")
+
+Jobs whose Naukri/LinkedIn/Indeed page only offers "Apply on company site" are followed to the employer page (Workday, Greenhouse, Lever, Ashby, custom careers pages):
+
+- The Apply control is waited for (up to `applyControlWaitMs`, default 15 s) because career sites render it late. Workday's "Start Your Application" dialog is answered with **Apply Manually** (never autofill or "last application").
+- If the site shows a **sign-in / create-account wall or a security check**, the run tells you and waits (default 10 min, `userWaitMs`) while **you** sign in or solve it in the open browser. It never types credentials, creates accounts, or solves checks. Without an interactive terminal it stops with `login_required` / `captcha_detected`.
+- Once the form appears it is filled from `profile.json` / saved answers exactly like other forms, and stops at the final `SUBMIT` approval.
+- Tip: sign in to the employer's career site once in the runner's browser profile; later runs on the same site skip the wall.

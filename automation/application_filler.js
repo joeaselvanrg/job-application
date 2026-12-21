@@ -60,6 +60,8 @@ function readText(filePath) {
 
 function normalize(value) {
   return String(value || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
     .toLowerCase()
     .replace(/[*_:./]+/g, " ")
     .replace(/[^a-z0-9+@\s-]/g, " ")
@@ -143,6 +145,7 @@ function loadCandidate(options = {}) {
   const educationRow = education.row;
   const experienceText = professional.totalProfessionalExperience || null;
   const configuredResume = instructionValue(instructions, ["resume file"]);
+  const location = personal.location || instructionValue(instructions, ["location", "current location", "city", "current city"]);
   return {
     profile,
     instructions,
@@ -156,7 +159,12 @@ function loadCandidate(options = {}) {
       lastName: instructionValue(instructions, ["last name", "surname", "family name"]),
       email: personal.email || null,
       phone: personal.phone || null,
-      location: personal.location || instructionValue(instructions, ["location", "current location", "city", "current city"]),
+      location,
+      city: location ? String(location).split(",")[0].trim() || null : null,
+      country: location && String(location).includes(",") ? String(location).split(",").pop().trim() || null : null,
+      addressLine1: instructionValue(instructions, ["address line 1", "address 1", "street address"]),
+      addressLine2: instructionValue(instructions, ["address line 2", "address 2"]),
+      postcode: instructionValue(instructions, ["postcode", "post code", "postal code", "zip code", "pin code", "pincode"]),
       currentCompany: professional.currentCompany || null,
       currentJobTitle: professional.currentJobTitle || null,
       experienceText,
@@ -268,6 +276,11 @@ function catalogDecision(field, candidate) {
     { id: "email", phrases: ["email", "e mail", "email address"], key: "email" },
     { id: "phone", phrases: ["phone", "mobile", "phone number", "mobile number", "mobile phone", "mobile phone number", "contact number", "telephone"], key: "phone" },
     { id: "location", phrases: ["location", "current location", "city", "current city", "where are you located", "where are you currently located", "where are you based", "what is your current location", "your current location", "which city are you located in", "which city do you live in"], key: "location" },
+    { id: "town", phrases: ["town", "town city", "city town", "town or city"], key: "city" },
+    { id: "country", phrases: ["country", "country region", "country of residence"], key: "country" },
+    { id: "addressLine1", phrases: ["address line 1", "address 1", "street address", "address"], key: "addressLine1" },
+    { id: "addressLine2", phrases: ["address line 2", "address 2"], key: "addressLine2" },
+    { id: "postcode", phrases: ["postcode", "post code", "postal code", "zip", "zip code", "pin code", "pincode"], key: "postcode" },
     { id: "currentCompany", phrases: ["current company", "current company name", "current employer", "present company", "present employer"], key: "currentCompany" },
     { id: "currentJobTitle", phrases: ["current job title", "current title", "current position", "present title"], key: "currentJobTitle" },
     { id: "experience", phrases: ["years of experience", "total experience", "total years of experience", "overall experience"], key: "experienceText" },
@@ -301,7 +314,8 @@ function catalogDecision(field, candidate) {
       : rule.id === "degree"
         ? DEGREE_PHRASES[normalize(value)] || [value]
         : [value];
-    const hits = matchingOptions(optionLabels(field), phrases);
+    const exact = optionLabels(field).filter((option) => phrases.some((phrase) => normalize(option) === normalize(phrase)));
+    const hits = exact.length === 1 ? exact : matchingOptions(optionLabels(field), phrases);
     if (hits.length === 1) {
       return { action: "select", field, value: hits[0], reason: `The option matches ${rule.id} from the profile.` };
     }
@@ -399,9 +413,77 @@ function resumeChoiceDecision(field, candidate) {
     : `The saved resume ${candidate.savedResumeName} is not among the offered resumes (${options.join(", ")}).`, extra);
 }
 
+const PRIVACY_CONSENT = /(allow us to (process|store|use)|(process|processing|store|storing|use|collect|collection) (of )?(your|my) personal|consent to (the )?(processing|collection|use|storage) of (your|my) personal|agree to (the )?(processing|collection) of (your|my) personal)/;
+
+/** Only a data-processing consent you explicitly opted into ("Consent to process personal data: yes"). Never legal declarations. */
+function privacyConsentDecision(field, candidate) {
+  if (field.type !== "checkbox") return null;
+  if (!PRIVACY_CONSENT.test(normalize(field.label))) return null;
+  if (yesNo(instructionValue(candidate.instructions, ["consent to process personal data", "privacy consent"])) !== "yes") return null;
+  if (field.checked) return { action: "keep", field, value: "checked", verify: true, reason: "Already ticked; kept for your review." };
+  return { action: "check", field, value: "checked", reason: 'You opted in with "Consent to process personal data: yes". Only data-processing consent boxes are ticked, never legal declarations.' };
+}
+
+function yesNo(value) {
+  const first = normalize(value).split(" ")[0];
+  return first === "yes" || first === "no" ? first : null;
+}
+
+const INDIA_PLACES = /\b(india|bengaluru|bangalore|chennai|hyderabad|kochi|cochin|trivandrum|thiruvananthapuram|mumbai|pune|delhi|noida|gurgaon|gurugram|kolkata|ahmedabad|coimbatore|kerala|karnataka|tamil nadu|telangana|maharashtra)\b/;
+
+function employerNames(candidate) {
+  const professional = (candidate.profile && candidate.profile.professional) || {};
+  return [professional.currentCompany, ...(professional.previousRoles || []).map((role) => role.company)].map(normalize).filter((name) => name.length > 2);
+}
+
+/**
+ * Yes/No declarations that employers repeat. Answers come only from what you
+ * stored (npm run answers) or from your employment history; nothing is guessed.
+ */
+function declarationDecision(field, candidate) {
+  if (!["radio", "select"].includes(field.type || "")) return null;
+  const text = cleanLabel(field.label);
+  const answer = (value, reason) => fillKnown(field, value === "yes" ? "Yes" : "No", reason, [value]);
+  const stored = (keys, name) => {
+    const raw = instructionValue(candidate.instructions, keys);
+    const value = yesNo(raw);
+    if (!value) return stopDecision(field, `${name} is not configured. Run npm run answers (or answer it once when asked) and it is reused.`);
+    return answer(value, `Copied from your stored answer "${keys[0]}".`);
+  };
+  if (/non[ -]?compete|non[ -]?solicit|restrictive covenant/.test(text)) {
+    return stored(["signed non-compete", "non-compete agreement", "non compete"], "Signed non-compete");
+  }
+  if (/\b(at least|over|above|older than|minimum of) 18\b|\b18 (years )?(of age )?(or|and) (older|over|above)\b|\bare you 18\b/.test(text)) {
+    return stored(["age 18 or older", "over 18", "at least 18"], "Age 18 or older");
+  }
+  if (/(authori[sz]ed|eligible|permitted|entitled) to work in the country/.test(text)) {
+    const raw = instructionValue(candidate.instructions, TOPIC_KEYS.visa);
+    const value = yesNo(raw);
+    if (!value) return stopDecision(field, "Work authorization is not configured. Run npm run answers.");
+    if (value === "yes") {
+      const where = normalize((candidate.jobContext && candidate.jobContext.location) || "");
+      if (!INDIA_PLACES.test(where)) {
+        return stopDecision(field, `Your stored work authorization is for India, and this job's location ("${(candidate.jobContext && candidate.jobContext.location) || "unknown"}") is not clearly in India. Confirm it.`);
+      }
+    }
+    return answer(value, 'Copied from your stored "Work authorization" (job is located in India).');
+  }
+  if (/\b(relatives?|family members?)\b/.test(text) && /\b(employed|work(s|ing)?|employees?|pending offers?)\b/.test(text)) {
+    return stored(["relatives at employer", "relatives employed at employer", "relatives at company"], "Relatives at the employer");
+  }
+  if (/\b(previously|formerly)\s+(worked|employed)\b|\bhave you (at any time |ever )?(worked|been employed) (for|at|with)\b|\bformer employee\b/.test(text)) {
+    const names = employerNames(candidate);
+    const named = names.find((name) => hasPhrase(text, name));
+    if (named) return stopDecision(field, `The question names "${named}", an employer in your history. Confirm it.`);
+    if (!names.length) return stopDecision(field, "Your employment history is empty in profile.json, so this was not inferred.");
+    return answer("no", `None of your employers in profile.json (${names.join(", ")}) is named in the question, per your employment history.`);
+  }
+  return null;
+}
+
 function consentDecision(field) {
   const label = normalize(field.label);
-  const consent = ["i agree", "terms", "privacy", "consent", "i certify", "i acknowledge", "i confirm", "i declare", "declaration", "i hereby", "i authorize", "i authorise"]
+  const consent = PRIVACY_CONSENT.test(label) || ["i agree", "terms", "privacy", "consent", "i certify", "i acknowledge", "i confirm", "i declare", "declaration", "i hereby", "i authorize", "i authorise"]
     .some((phrase) => hasPhrase(label, phrase) || label.startsWith(phrase));
   if (!consent) return null;
   return stopDecision(field, "Consent and legal declarations are never ticked automatically. Decide this one yourself.", { kind: "consent", never: true });
@@ -604,8 +686,13 @@ function decideField(field, candidate) {
   if (field.type === "password") {
     return stopDecision(field, "Password fields are never filled.", { kind: "password", never: true });
   }
+  const privacy = privacyConsentDecision(field, candidate);
+  if (privacy) return privacy;
   const consent = consentDecision(field);
   if (consent) return consent;
+  if (labelIs(field.label, ["find address", "address lookup", "search address", "start typing an address"])) {
+    return { action: "skip", field, value: null, reason: "Address look-up helper; the address fields are filled directly." };
+  }
   const resumeChoice = resumeChoiceDecision(field, candidate);
   if (resumeChoice) return resumeChoice;
   const resume = resumeDecision(field, candidate);
@@ -616,6 +703,8 @@ function decideField(field, candidate) {
   if (catalog) return catalog;
   const instructed = instructionDecision(field, candidate);
   if (instructed) return instructed;
+  const declared = declarationDecision(field, candidate);
+  if (declared) return declared;
   const screening = screeningDecision(field, candidate);
   if (screening) return screening;
   return stopDecision(field, "No matching answer is stored in profile.json or instructions.md. Confirm this question before continuing.");

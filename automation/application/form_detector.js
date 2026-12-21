@@ -99,7 +99,7 @@ function browserCapture(args) {
       const labelledBy = group.getAttribute("aria-labelledby");
       const labelled = labelledBy ? labelledBy.split(/\s+/).map((id) => textOf(document.getElementById(id))).filter(Boolean).join(" ") : "";
       const legend = textOf(group.querySelector("legend")) || group.getAttribute("aria-label") || "";
-      if (labelled || legend) return (labelled || legend).replace(/\s*Required\s*$/i, "").slice(0, 200);
+      if (labelled || legend) return (labelled || legend).replace(/\s*Required\s*$/i, "").slice(0, 600);
     }
     let common = first.parentElement;
     while (common && !elements.every((element) => common.contains(element))) common = common.parentElement;
@@ -108,7 +108,7 @@ function browserCapture(args) {
     for (let depth = 0; depth < 6 && node; depth += 1) {
       const children = [...node.children];
       const before = children.slice(0, children.indexOf(branch)).reverse();
-      const heading = before.find((child) => !child.querySelector("input, textarea, select") && textOf(child).length > 2 && textOf(child).length < 200);
+      const heading = before.find((child) => !child.querySelector("input, textarea, select") && textOf(child).length > 2 && textOf(child).length < 600);
       if (heading) return textOf(heading);
       if (node === root) break;
       branch = node;

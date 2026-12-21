@@ -17,7 +17,7 @@
 const readline = require("readline");
 
 function buildSummary({ job = {}, platform = "", page = null, answers = [], finalButton = null, note = "" }) {
-  const entered = answers.filter((answer) => ["fill", "select", "upload"].includes(answer.action));
+  const entered = answers.filter((answer) => ["fill", "select", "upload", "check"].includes(answer.action));
   const uploads = entered.filter((answer) => answer.action === "upload").map((answer) => answer.display);
   const savedChoice = entered.find((answer) => /saved resume/i.test(answer.reason || ""));
   return {
@@ -121,6 +121,21 @@ function createCliInteraction(options = {}) {
       if (!interactive) return "skip";
       const answer = await ask("Submit it yourself in the browser if you want to, then type DONE (or SKIP if you did not submit): ");
       return /^done$/i.test(answer) ? "done" : "skip";
+    },
+    /** Keeps the browser open until you answer here ("next" or "stop") or close it (signal aborts: "stop"). */
+    async waitForNext({ remaining = 0, signal } = {}) {
+      if (!interactive || signal?.aborted) return "stop";
+      const question = remaining
+        ? `Finish in the browser if you want to, then press Enter to go to the next job (${remaining} left), or type STOP to end the run: `
+        : "This was the last job. Finish in the browser if you want to, then press Enter to end the run: ";
+      const rl = readline.createInterface({ input, output });
+      const answer = await new Promise((resolve) => {
+        rl.once("close", () => resolve("stop"));
+        signal?.addEventListener("abort", () => rl.close(), { once: true });
+        rl.question(question, resolve);
+      });
+      rl.close();
+      return remaining && !/^(stop|quit|exit|q)$/i.test(String(answer).trim()) ? "next" : "stop";
     },
   };
 }

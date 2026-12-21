@@ -65,6 +65,16 @@ async function applyActions(page, actions, log = () => {}) {
     if (action.action === "fill") await fillText(page, field, action.value);
     else if (action.action === "select") {
       if (String(field.value || "") !== String(action.value)) await selectOption(page, field, action.value);
+    } else if (action.action === "check") {
+      const target = page.locator(`[data-runner-id="${field.selector}"]`);
+      try {
+        await target.check({ timeout: 5000 });
+      } catch (error) {
+        await target.evaluate((element) => {
+          const label = element.id ? document.querySelector(`label[for="${CSS.escape(element.id)}"]`) : null;
+          (label || element.closest("label") || element).click();
+        });
+      }
     } else if (action.action === "upload") {
       await page.locator(`[data-runner-id="${field.selector}"]`).setInputFiles(action.value);
     } else {
@@ -174,17 +184,38 @@ async function approvalStep({ adapter, page, job, answers, interaction, log, pla
   return { status: "skipped_by_user", reason: "You skipped this application at the final review. Nothing was submitted.", review };
 }
 
+const THANKS_PATH = /\/(thanks|thank[-_]?you|application[-_]submitted)\/?$/i;
+
+function onThanksPage(page) {
+  try {
+    return THANKS_PATH.test(new URL(page.url()).pathname);
+  } catch (error) {
+    return false;
+  }
+}
+
+/** Pauses for you. If you finish and submit the form in the browser meanwhile, that is reported as confirmed. */
+async function pauseForUser({ adapter, page, interaction, details }) {
+  const baseline = await adapter.confirmationCount(page).catch(() => 0);
+  const wasThanks = onThanksPage(page);
+  const decision = await interaction.resolveStop({ page, ...details });
+  const confirmed = !page.isClosed() && ((await adapter.confirmationCount(page).catch(() => 0)) > baseline || (!wasThanks && onThanksPage(page)));
+  return { decision, confirmed };
+}
+
 async function runForm({ adapter, page, job, candidate, interaction, log = () => {}, platform, rootSelectors = [], answersPath }) {
   let answers = [];
   let previous = "";
   const resolved = new Set();
   const typed = new Map();
+  const submittedByUser = () => ({ status: "submitted", reason: `You submitted it yourself; the site shows its confirmation page (${page.url().split("?")[0]}).`, review: buildSummary({ job, platform, page, answers }) });
   for (let step = 1; step <= MAX_STEPS; step += 1) {
     const snapshot = await capture(page, { rootSelectors });
     const signature = formSignature(snapshot);
     if (previous && signature === previous) {
       const errors = (snapshot.errors || []).join("; ");
-      const decision = await interaction.resolveStop({ job, page, stop: { field: null, reason: `The form did not move to the next step. ${errors || "No error message was shown."}` } });
+      const { decision, confirmed } = await pauseForUser({ adapter, page, interaction, details: { job, stop: { field: null, reason: `The form did not move to the next step. ${errors || "No error message was shown."}` } } });
+      if (confirmed) return submittedByUser();
       if (decision !== "continue") {
         return { status: "application_stopped_validation", reason: `The form did not advance${errors ? `: ${errors}` : "."}`, review: buildSummary({ job, platform, page, answers }) };
       }
@@ -229,7 +260,8 @@ async function runForm({ adapter, page, job, candidate, interaction, log = () =>
 
     if (stops.length) {
       const first = stops[0];
-      const decision = await interaction.resolveStop({ job, page, stop: { field: first.field?.label, reason: first.reason }, stops });
+      const { decision, confirmed } = await pauseForUser({ adapter, page, interaction, details: { job, stop: { field: first.field?.label, reason: first.reason }, stops } });
+      if (confirmed) return submittedByUser();
       if (decision !== "continue") {
         const kind = first.kind === "resume_selection" ? "resume_selection_required" : first.kind === "consent" ? "consent_required" : "application_stopped_unknown_question";
         return { status: kind, reason: `${first.field?.label || "(page)"}: ${first.reason}`, review: buildSummary({ job, platform, page, answers }) };
@@ -266,17 +298,56 @@ async function runForm({ adapter, page, job, candidate, interaction, log = () =>
   return { status: "application_stopped_validation", reason: `The form had more than ${MAX_STEPS} steps.`, review: buildSummary({ job, platform, page, answers }) };
 }
 
+/**
+ * Career sites often put a sign-in or "create account" wall in front of the form
+ * (Workday, Oracle HCM) or a security check. The run never types credentials and
+ * never solves checks: with a person at the terminal it waits while they do it
+ * in the open browser window, then carries on. Without one it stops.
+ */
+async function waitForUserToClear({ careers, target, job, classified, interaction, criteria, log }) {
+  const blocked = (result) => result === "login_required" || result === "captcha_detected";
+  if (!blocked(classified.result)) return classified;
+  if (!interaction.interactive) return classified;
+  const timeoutMs = criteria.userWaitMs ?? 10 * 60 * 1000;
+  const pollMs = criteria.userPollMs ?? 3000;
+  const what = classified.result === "login_required" ? "Sign in or create your account yourself" : "Complete the security check yourself";
+  log(`[external] ${what} in the open browser window (the run never types credentials). Waiting up to ${Math.round(timeoutMs / 60000) || "a few"} minute(s)...`);
+  const deadline = Date.now() + timeoutMs;
+  let current = classified;
+  while (Date.now() < deadline) {
+    await target.waitForTimeout(pollMs).catch(() => {});
+    current = await careers.classifyPage(target, job).catch(() => current);
+    if (!blocked(current.result)) {
+      log(`[external] Continuing: ${current.result}.`);
+      await target.waitForTimeout(800).catch(() => {});
+      return careers.classifyPage(target, job).catch(() => current);
+    }
+  }
+  return { ...current, reason: `${current.reason} Timed out waiting for you.` };
+}
+
 async function runExternal({ context, page, job, candidate, criteria = {}, interaction, log }) {
   const careers = new CompanyCareersPlatform({ page, context, criteria, log });
   let target = page;
   let classified = await careers.classifyPage(target, job);
   log(`[external] ${classified.result} — ${classified.reason} (${classified.finalUrl})`);
-  if (classified.result === "job_page_found") {
+  if (classified.result === "external_redirect_failed") {
+    // A careers LISTING: open the one entry whose title is this job's title. Anything else stays untouched.
+    const found = await careers.openListedJob(target, job);
+    log(`[external] listing — ${found.reason}`);
+    if (found.status !== "opened") return { status: "external_redirect_failed", reason: found.reason, finalUrl: classified.finalUrl };
+    classified = await careers.classifyPage(target, job);
+    log(`[external] ${classified.result} — ${classified.reason} (${classified.finalUrl})`);
+  }
+  classified = await waitForUserToClear({ careers, target, job, classified, interaction, criteria, log });
+  // Up to three rounds: job page -> Apply -> (sign-in wall -> back on the job page) -> Apply -> form.
+  for (let round = 0; round < 3 && classified.result === "job_page_found"; round += 1) {
     const opened = await careers.openApplication(job, classified.header, target);
     if (opened.status !== "form_opened") return { status: opened.status, reason: opened.reason, finalUrl: target.url() };
     target = opened.page;
     classified = await careers.classifyPage(target, job);
     log(`[external] ${classified.result} — ${classified.reason} (${classified.finalUrl})`);
+    classified = await waitForUserToClear({ careers, target, job, classified, interaction, criteria, log });
   }
   if (classified.result !== "application_form_found") return { status: classified.result, reason: classified.reason, finalUrl: classified.finalUrl };
   careers.page = target;
@@ -286,6 +357,7 @@ async function runExternal({ context, page, job, candidate, criteria = {}, inter
 
 async function processJob({ context, page, job, candidate, criteria = {}, interaction, log = console.log }) {
   const platform = platformForJob(job);
+  candidate.jobContext = { location: job.location || "", company: job.company || "", title: job.jobTitle || job.title || "" };
   const adapter = createPlatform(platform, { page, context, criteria, log });
   const done = (outcome, applicationType) => ({
     result: outcome.status,
@@ -324,7 +396,7 @@ async function processJob({ context, page, job, candidate, criteria = {}, intera
       platform,
       finalButton: opened.button,
       note: opened.reason,
-      submit: () => adapter.clickDirectApply(page, opened.button, { candidate, log }),
+      submit: () => adapter.clickDirectApply(page, opened.button, { candidate, log, interaction, job, answersPath: criteria.answersPath }),
     });
     return done(outcome, opened.applicationType);
   }

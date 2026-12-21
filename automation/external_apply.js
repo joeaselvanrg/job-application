@@ -94,7 +94,8 @@ function isLogin(page) {
   const password = (page.fields || []).some((field) => field.type === "password");
   const signIn = /sign in|log in|login|create an account|authentication required/.test(blob);
   if (password && signIn) return true;
-  return /^(sign in|log in|login)\b/.test(title);
+  // A stale "Sign In" title must not hide a form that has already appeared (single-page apps rarely retitle).
+  return /^(sign in|log in|login)\b/.test(title) && !(page.fields || []).some(isApplicationField);
 }
 
 function isExpired(page) {

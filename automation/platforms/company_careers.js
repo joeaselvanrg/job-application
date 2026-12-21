@@ -13,7 +13,10 @@ const { BasePlatform } = require("./base_platform");
 const { titlesMatch } = require("../lib/job_identity");
 const { classifyDestination } = require("../external_apply");
 
-const APPLY_CONTROL = /^(apply|apply now|apply for this job|apply for this position|apply to this job|i'?m interested|start application|start your application|apply online)$/i;
+const APPLY_CONTROL = /^(apply|apply now|apply for this job|apply for this position|apply to this job|apply for job|apply to job|apply here|i'?m interested|i'?m interested in this job|start application|start your application|apply online|apply today|quick apply)(\s*[>\u203a\u2192\u00bb])?$/i;
+// "Apply Manually" is the only entry mode chosen on Workday-style dialogs: autofill and "last application" depend on an account.
+const ENTRY_MODE_MANUAL = /^apply manually$/i;
+const DEFAULT_APPLY_WAIT_MS = 15000;
 
 function readCareersHeader() {
   const textOf = (element) => String(element?.innerText || element?.textContent || "").replace(/\s+/g, " ").trim();
@@ -53,9 +56,9 @@ function markApplyControl(pattern) {
   const visible = (element) => !!(element && (element.offsetWidth || element.offsetHeight || element.getClientRects().length));
   const regex = new RegExp(pattern, "i");
   document.querySelectorAll("[data-runner-apply]").forEach((element) => element.removeAttribute("data-runner-apply"));
-  const control = [...document.querySelectorAll("a, button, input[type='button'], input[type='submit']")]
-    .filter(visible)
-    .find((element) => regex.test(textOf(element)) || regex.test((element.getAttribute("aria-label") || "").trim()));
+  const candidates = [...document.querySelectorAll("a, button, [role='button'], input[type='button'], input[type='submit']")].filter(visible);
+  const control = candidates.find((element) => element.getAttribute("data-automation-id") === "adventureButton")
+    || candidates.find((element) => regex.test(textOf(element)) || regex.test((element.getAttribute("aria-label") || "").trim()));
   if (!control) return null;
   control.setAttribute("data-runner-apply", "careers");
   return { text: textOf(control), href: control.href || "" };
@@ -96,8 +99,51 @@ class CompanyCareersPlatform extends BasePlatform {
     return header ? "external" : "none";
   }
 
+  /** Career pages render their Apply control late (single-page apps), so poll instead of looking once. */
+  async findApplyControl(page, timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const control = await page.evaluate(markApplyControl, APPLY_CONTROL.source).catch(() => null);
+      if (control) return control;
+      if (Date.now() >= deadline) return null;
+      await page.waitForTimeout(500).catch(() => {});
+    }
+  }
+
+  /** Picks "Apply Manually" when the site asks how to start. Never autofill or "last application". */
+  async chooseEntryMode(page) {
+    const dialog = page.locator("[role='dialog'], [aria-modal='true']").first();
+    if (!(await dialog.isVisible().catch(() => false))) return null;
+    const manual = dialog.getByRole("button", { name: ENTRY_MODE_MANUAL }).or(dialog.getByRole("link", { name: ENTRY_MODE_MANUAL })).first();
+    if (!(await manual.count().catch(() => 0))) return null;
+    await manual.click().catch(() => {});
+    return "Apply Manually";
+  }
+
+  /**
+   * On a careers listing, finds links whose text is this job's title. Exactly one
+   * match is opened in the same tab; none or several stop, so another job is never chosen.
+   */
+  async openListedJob(page, job) {
+    const title = job.jobTitle || job.title || "";
+    if (!title) return { status: "not_found", reason: "The job has no title to look for on the careers page." };
+    const entries = await page.evaluate(() => {
+      const textOf = (element) => String(element?.innerText || element?.textContent || "").replace(/\s+/g, " ").trim();
+      const visible = (element) => !!(element && (element.offsetWidth || element.offsetHeight || element.getClientRects().length));
+      const seen = new Set();
+      return [...document.querySelectorAll("a[href]")].filter(visible).map((anchor) => ({ text: textOf(anchor).slice(0, 160), href: anchor.href }))
+        .filter((item) => item.text && /^https?:/i.test(item.href) && !seen.has(item.href) && seen.add(item.href));
+    }).catch(() => []);
+    const matches = entries.filter((item) => titlesMatch(title, item.text));
+    if (!matches.length) return { status: "not_found", reason: `No entry titled "${title}" is listed on this careers page. No other job was selected.` };
+    if (matches.length > 1) return { status: "ambiguous", reason: `More than one entry on this careers page matches "${title}" (ambiguous), so none was opened.` };
+    await page.goto(matches[0].href, { waitUntil: "domcontentloaded", timeout: 45000 }).catch(() => {});
+    await page.waitForTimeout(1000).catch(() => {});
+    return { status: "opened", reason: `Opened the single listed entry "${matches[0].text}" (${matches[0].href}).` };
+  }
+
   async openApplication(job, header, page = this.page) {
-    const control = await page.evaluate(markApplyControl, APPLY_CONTROL.source);
+    const control = await this.findApplyControl(page, this.criteria.applyControlWaitMs ?? DEFAULT_APPLY_WAIT_MS);
     if (!control) return { status: "no_apply_method", reason: "The job page has no Apply button." };
     const popup = page.context().waitForEvent("page", { timeout: 8000 }).catch(() => null);
     const startUrl = page.url();
@@ -105,11 +151,17 @@ class CompanyCareersPlatform extends BasePlatform {
     const opened = await Promise.race([
       popup,
       page.waitForURL((url) => url.toString() !== startUrl, { timeout: 8000 }).then(() => page).catch(() => null),
+      page.locator("[role='dialog'], [aria-modal='true']").first().waitFor({ state: "visible", timeout: 8000 }).then(() => page).catch(() => null),
     ]);
     const target = opened || page;
     await target.waitForLoadState("domcontentloaded", { timeout: 30000 }).catch(() => {});
-    await target.waitForTimeout(1500);
-    return { status: "form_opened", applicationType: "external", page: target, reason: `Clicked "${control.text}" on the job page.` };
+    await target.waitForTimeout(1000);
+    const mode = await this.chooseEntryMode(target);
+    if (mode) {
+      await target.waitForLoadState("domcontentloaded", { timeout: 30000 }).catch(() => {});
+      await target.waitForTimeout(1500);
+    }
+    return { status: "form_opened", applicationType: "external", page: target, reason: `Clicked "${control.text}"${mode ? ` and chose "${mode}"` : ""} on the job page.` };
   }
 }
 

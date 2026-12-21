@@ -14,9 +14,10 @@ const { titlePrefilter } = require("../discovery/job_search");
 const { extractExperience, extractTechnologies } = require("../discovery/job_text");
 const { scoreJob, candidateYears, preferredPlaces } = require("../../job_matcher");
 const { recordOutcome, loadProcessedKeys, readApplications, JobHistory } = require("../application/application_logger");
-const { queueDecision, HOLD_OPEN } = require("../playwright_runner");
+const { queueDecision, holdForUser, HOLD_OPEN } = require("../playwright_runner");
 const { buildSummary, createCliInteraction } = require("../application/approval_gate");
 const { LinkedInPlatform } = require("../platforms/linkedin");
+const { naukriApplyAccepted } = require("../platforms/naukri");
 const { loadCandidate, decideField } = require("../application_filler");
 const { typedDecision } = require("../application/application_engine");
 
@@ -192,6 +193,33 @@ test("queue policy: continue after a redirect, stop after the configured limit",
   assert(HOLD_OPEN.has("application_stopped_unknown_question") && HOLD_OPEN.has("captcha_detected"), "hold open statuses");
 });
 
+test("Naukri result page confirms only this job ID with code 200", () => {
+  const url = (response) => `https://www.naukri.com/myapply/saveApply?strJobsarr=[151226032632]&applytype=single&multiApplyResp=${encodeURIComponent(response)}&jobTitle=Java%20Developer`;
+  equal(naukriApplyAccepted(url('{"151226032632":200}'), "151226032632"), true);
+  equal(naukriApplyAccepted(url('{"151226032632":403}'), "151226032632"), false, "refused");
+  equal(naukriApplyAccepted(url('{"999999999999":200}'), "151226032632"), false, "another job");
+  equal(naukriApplyAccepted(url("not json"), "151226032632"), false);
+  equal(naukriApplyAccepted("https://www.naukri.com/myapply/saveApply", "151226032632"), false);
+  equal(naukriApplyAccepted(url('{"151226032632":200}').replace("www.naukri.com", "example.com"), "151226032632"), false);
+});
+
+test("a held job goes to the next one on Enter, ends on STOP, and ends when the browser is closed", async () => {
+  const { EventEmitter } = require("events");
+  const { PassThrough } = require("stream");
+  const hold = (act, remaining = 2) => {
+    const input = new PassThrough();
+    const context = new EventEmitter();
+    const interaction = createCliInteraction({ interactive: true, input, output: new PassThrough() });
+    const result = holdForUser({ context, interaction, remaining, log() {} });
+    act({ input, context });
+    return result;
+  };
+  equal(await hold(({ input }) => input.write("\n")), "next");
+  equal(await hold(({ input }) => input.write("STOP\n")), "stop");
+  equal(await hold(({ input }) => input.write("\n"), 0), "stop", "last job");
+  equal(await hold(({ context }) => context.emit("close")), "closed");
+});
+
 test("approval gate never approves without an interactive terminal", async () => {
   const output = { text: "", write(chunk) { this.text += chunk; } };
   const gate = createCliInteraction({ interactive: false, output });
@@ -247,6 +275,67 @@ test("resume settings: configured file and exact saved resume name", () => {
   equal(candidate.savedResumeName, "joeaselvan_resume.pdf");
   equal(candidate.configuredResume, "resume.pdf");
   assert(candidate.resumePath && path.basename(candidate.resumePath) === "resume.pdf", "resume.pdf resolved");
+});
+
+const DECL = [
+  "Age 18 or older: yes", "Relatives at employer: no", "Signed non-compete: no", "Work authorization: yes",
+  "Consent to process personal data: yes", "Address line 1: 12 Test Street", "Postcode: 695001",
+].join("\n");
+function declCandidate(extra = "", context = { location: "Bengaluru, Karnataka" }) {
+  const c = loadCandidate({ instructionsText: `${require("../application_filler").SELF_CHECK_INSTRUCTIONS}${extra}\n${DECL}\nLocation: Trivandrum, Kerala, India\n` });
+  c.jobContext = context;
+  return c;
+}
+const yesNo = (label) => ({ label, type: "radio", required: true, options: ["Yes", "No"], optionIds: {}, selected: [] });
+
+test("declarations: 18+, relatives, non-compete come only from answers you stored; employer history gives 'previously worked'", () => {
+  const c = declCandidate();
+  const d = (label) => decideField(yesNo(label), c);
+  equal(d("Are you at least 18 years old?").value, "Yes");
+  equal(d("Do you have relatives who are currently employed by Infor or a Koch affiliated company (ex. Georgia-Pacific, INVISTA) or who have pending offers?").value, "No");
+  equal(d("Have you at any time signed a non-compete, non-solicitation, confidential information or similar agreement with any previous employer?").value, "No");
+  const worked = d("Have you previously worked for Infor or an Infor affiliated company (ex. Koch, Georgia-Pacific)?");
+  equal(worked.value, "No");
+  assert(/employment history/i.test(worked.reason), worked.reason);
+  // Not stored => stop, never guessed.
+  const bare = loadCandidate({ instructionsText: require("../application_filler").SELF_CHECK_INSTRUCTIONS });
+  equal(decideField(yesNo("Are you at least 18 years old?"), bare).action, "stop");
+  equal(decideField(yesNo("Do you have relatives employed by Acme?"), bare).action, "stop");
+  // An employer from your own history named in the question is never auto-answered.
+  const own = bare.profile.professional.currentCompany;
+  equal(decideField(yesNo(`Have you previously worked for ${own}?`), declCandidate()).action, "stop");
+});
+
+test("declarations: 'legally authorised to work in the country the role is based in' needs an Indian job location", () => {
+  const q = "Are you legally authorised to work in the country in which the role you are applying for is based?";
+  equal(decideField(yesNo(q), declCandidate()).value, "Yes");
+  equal(decideField(yesNo(q), declCandidate("", { location: "London, UK" })).action, "stop");
+  equal(decideField(yesNo(q), declCandidate("", {})).action, "stop");
+});
+
+test("address fields: town and country come from your stated location; address lines only from stored answers; accents in Résumé are normalised", () => {
+  const c = declCandidate();
+  const text = (label, extra = {}) => decideField({ label, type: "text", required: true, ...extra }, c);
+  equal(text("Town").value, "Trivandrum");
+  equal(text("Address Line 1").value, "12 Test Street");
+  equal(text("Postcode").value, "695001");
+  equal(text("Address Line 2", { required: false }).action, "skip");
+  equal(text("Find Address", { required: false }).action, "skip");
+  equal(decideField({ label: "Country", type: "select", required: true, options: ["India", "British Indian Ocean Territory", "Italy"] }, c).value, "India");
+  const resume = decideField({ label: "Résumé / CV", type: "file", required: true }, c);
+  equal(resume.action === "upload" || /No resume file was found/.test(resume.reason), true, resume.reason);
+});
+
+test("privacy consent: ticked only when you opted in; other legal declarations are never ticked", () => {
+  const box = (label) => ({ label, type: "checkbox", required: true, options: ["on"], optionIds: {}, selected: [], checked: false, selector: "x" });
+  const privacy = "(Required) Allow us to process your personal information. *";
+  const on = decideField(box(privacy), declCandidate());
+  equal(on.action, "check");
+  const off = decideField(box(privacy), loadCandidate({ instructionsText: require("../application_filler").SELF_CHECK_INSTRUCTIONS }));
+  equal(off.action, "stop");
+  equal(off.kind, "consent");
+  equal(decideField(box("I certify that all information provided is true"), declCandidate()).action, "stop");
+  equal(decideField(box("I agree to the terms and conditions"), declCandidate()).action, "stop");
 });
 
 finish("Unit tests");

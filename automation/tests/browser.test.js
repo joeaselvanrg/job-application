@@ -309,6 +309,176 @@ test("Indeed Cloudflare verification page stops discovery as a security check", 
   equal(search.jobs.length, 0);
 });
 
+function naukriJob(id) {
+  return { platform: "naukri", jobId: id, url: `https://www.naukri.com/job-listings-java-developer-acme-kochi-1-to-3-years-${id}`, company: "Acme", jobTitle: "Java Developer" };
+}
+
+test("company site (Workday-style): late Apply button, Apply Manually, waits while YOU sign in, then fills and stops at approval", async () => {
+  await freshPage();
+  const interaction = scripted({ approve: "skip" });
+  const logs = [];
+  const running = processJob({ context, page, job: naukriJob("181225900010"), candidate, criteria: { ...criteria, applyControlWaitMs: 8000, userWaitMs: 30000, userPollMs: 300 }, interaction, log: (line) => logs.push(line) });
+  // Play the human: sign in by hand once the sign-in wall appears. The runner must not type credentials.
+  const signedIn = (async () => {
+    for (let i = 0; i < 60; i += 1) {
+      const wd = context.pages().find((item) => item.url().includes("/apply/signin"));
+      if (wd && (await wd.locator("#signin").count().catch(() => 0))) {
+        await wd.waitForTimeout(4500);
+        assert((await wd.inputValue("#p")) === "", "runner never types a password");
+        assert((await wd.inputValue("#e")) === "", "runner never types into the sign-in email box");
+        await wd.click("#signin");
+        return true;
+      }
+      await page.waitForTimeout(300);
+    }
+    return false;
+  })();
+  const outcome = await running;
+  assert(await signedIn, "sign-in wall appeared");
+  equal(outcome.result, "skipped_by_user", outcome.reason);
+  assert(logs.some((line) => /sign in|log in/i.test(line) && /yourself|waiting/i.test(line)), "told the user to sign in themselves: " + logs.join(" // "));
+  const wd = context.pages().find((item) => item.url().includes("myworkdayjobs.com"));
+  equal(await wd.inputValue("#first_name"), "Joea");
+  equal(await wd.evaluate(() => document.querySelector("#resume").files[0]?.name), "resume.pdf");
+  equal(await wd.evaluate(() => Boolean(window.__manual)), false, "page was replaced after manual navigation");
+  assert(interaction.calls.some((call) => call.type === "approve"), "reached approval");
+  equal(posts().length, 0, "no form was posted");
+});
+
+test("company site: without an interactive terminal a sign-in wall is login_required and nothing is typed", async () => {
+  await freshPage();
+  const interaction = { ...scripted(), interactive: false };
+  const outcome = await processJob({ context, page, job: naukriJob("181225900010"), candidate, criteria: { ...criteria, applyControlWaitMs: 8000, userWaitMs: 20000, userPollMs: 300 }, interaction, log: () => {} });
+  equal(outcome.result, "login_required", outcome.reason);
+  const wd = context.pages().find((item) => item.url().includes("/apply/signin"));
+  equal(await wd.inputValue("#p"), "");
+});
+
+test("company site: a page that never shows an Apply control is no_apply_method after the wait", async () => {
+  await freshPage();
+  const outcome = await processJob({ context, page, job: naukriJob("181225900011"), candidate, criteria: { ...criteria, applyControlWaitMs: 1500 }, interaction: scripted(), log: () => {} });
+  equal(outcome.result, "no_apply_method", outcome.reason);
+});
+
+test("Naukri chat: Yes/No radios outside the footer are read; with no stored answer the terminal is asked, the pick is clicked, and it can be saved", async () => {
+  await freshPage();
+  const answersPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "answers-")), "instructions.local.md");
+  fs.writeFileSync(answersPath, "# Saved\n");
+  const ownCandidate = { ...candidate, instructions: new Map(candidate.instructions) };
+  const interaction = scripted({ approve: "submit", ask: ({ field }) => (/employment bond/i.test(field.label) ? "No" : ""), save: true });
+  const outcome = await processJob({ context, page, job: naukriChatJob("181225900006"), candidate: ownCandidate, criteria: { ...criteria, answersPath }, interaction, log: () => {} });
+  equal(outcome.result, "submitted", outcome.reason);
+  equal((await page.evaluate(() => window.__chatAnswers))[0], "No");
+  const asked = interaction.calls.filter((call) => call.type === "ask");
+  equal(asked.length, 1);
+  assert(asked[0].question.options.join("|") === "Yes|No", "options were visible to the asker: " + asked[0].question.options.join("|"));
+  assert(/employment bond[^\n]*: No/i.test(fs.readFileSync(answersPath, "utf8")), "answer saved for next time");
+});
+
+test("Naukri chat: a question nobody answers stops as an unknown question (not 'application_started') and sends nothing", async () => {
+  await freshPage();
+  const outcome = await processJob({ context, page, job: naukriChatJob("181225900006"), candidate, criteria, interaction: scripted({ approve: "submit" }), log: () => {} });
+  equal(outcome.result, "application_stopped_unknown_question", outcome.reason);
+  assert(/employment bond/i.test(outcome.reason), outcome.reason);
+  equal(await page.evaluate(() => window.__chatSubmitted), false);
+});
+
+function winspireJob(id) {
+  return { platform: "naukri", jobId: id, url: `https://www.naukri.com/job-listings-java-developer-junior-winspire-tech-bengaluru-0-to-5-years-${id}`, company: "Winspire Tech", jobTitle: "Java Developer - Junior" };
+}
+
+test("company careers LISTING: the one entry matching the job title is opened and applied to; other jobs are never touched", async () => {
+  await freshPage();
+  const interaction = scripted({ approve: "skip" });
+  const outcome = await processJob({ context, page, job: winspireJob("151226500922"), candidate, criteria: { ...criteria, applyControlWaitMs: 3000 }, interaction, log: () => {} });
+  equal(outcome.result, "skipped_by_user", outcome.reason);
+  const form = context.pages().find((item) => item.url().includes("/java-developer-junior/apply"));
+  assert(form, "application form opened");
+  equal(await form.inputValue("#first_name"), "Joea");
+  assert(!traffic.requests.some((line) => /python-developer|data-analyst/.test(line)), "no other job was opened");
+  equal(posts().length, 0);
+});
+
+test("company careers LISTING: two entries with the same title are ambiguous, so nothing is opened", async () => {
+  await freshPage();
+  const outcome = await processJob({ context, page, job: winspireJob("151226500923"), candidate, criteria, interaction: scripted(), log: () => {} });
+  equal(outcome.result, "external_redirect_failed", outcome.reason);
+  assert(/more than one|ambiguous/i.test(outcome.reason), outcome.reason);
+  assert(!traffic.requests.some((line) => /java-developer-junior(-2)?$/.test(line)), "no entry opened");
+});
+
+function inforJob() {
+  return { platform: "company_careers", url: "https://careers.infor.com/en/postings/d080f4ee-68b9-4f1a-a1dc-93bc04d7ca62", company: "Infor", jobTitle: "Software Engineer, Associate ( Support , Troubleshooting )", location: "Hyderabad, India" };
+}
+
+const INFOR_ANSWERS = ["Age 18 or older: yes", "Relatives at employer: no", "Signed non-compete: no", "Work authorization: yes", "Consent to process personal data: yes", "Address line 1: 12 Test Street", "Postcode: 695001", "Location: Trivandrum, Kerala, India"].join("\n");
+
+test("Infor-style employer form: personal details, address, country, résumé, five Yes/No declarations and the data-processing consent are filled; stops at approval", async () => {
+  await freshPage();
+  const inforCandidate = loadCandidate({ instructionsText: `${SELF_CHECK_INSTRUCTIONS}${INFOR_ANSWERS}\n` });
+  const interaction = scripted({ approve: "skip" });
+  const outcome = await processJob({ context, page, job: inforJob(), candidate: inforCandidate, criteria: { ...criteria, applyControlWaitMs: 3000 }, interaction, log: () => {} });
+  equal(outcome.result, "skipped_by_user", outcome.reason);
+  const form = context.pages().find((item) => item.url().endsWith("/apply"));
+  equal(await form.inputValue("#fn"), "Joea");
+  equal(await form.inputValue("#ln"), "Selvan");
+  equal(await form.inputValue("#em"), inforCandidate.answers.email);
+  equal(await form.inputValue("#co"), "India");
+  equal(await form.inputValue("#a1"), "12 Test Street");
+  equal(await form.inputValue("#a2"), "", "optional address line left blank");
+  equal(await form.inputValue("#fa"), "", "address look-up helper untouched");
+  equal(await form.inputValue("#tw"), "Trivandrum");
+  equal(await form.inputValue("#pc"), "695001");
+  equal(await form.evaluate(() => document.querySelector("#cv").files[0]?.name), "resume.pdf");
+  const picked = await form.evaluate(() => ["q1", "q2", "q3", "q4", "q5"].map((name) => document.querySelector(`input[name=${name}]:checked`)?.value));
+  equal(picked.join(","), "Yes,Yes,No,No,No");
+  equal(await form.evaluate(() => document.querySelector("input[name=consent]").checked), true);
+  const approval = interaction.calls.find((call) => call.type === "approve").summary;
+  assert(approval.entered.some((answer) => /Allow us to process/i.test(answer.label)), "consent is listed for your review at approval");
+  equal(posts().length, 0, "nothing was posted");
+});
+
+test("Infor-style form without stored declarations or consent opt-in: nothing is guessed or ticked", async () => {
+  await freshPage();
+  const bare = loadCandidate({ instructionsText: `${SELF_CHECK_INSTRUCTIONS}Location: Trivandrum, Kerala, India\n` });
+  const interaction = scripted({ approve: "skip" });
+  const outcome = await processJob({ context, page, job: inforJob(), candidate: bare, criteria: { ...criteria, applyControlWaitMs: 3000 }, interaction, log: () => {} });
+  assert(/unknown_question|consent_required/.test(outcome.result), outcome.result + " " + outcome.reason);
+  const form = context.pages().find((item) => item.url().endsWith("/apply"));
+  equal(await form.evaluate(() => document.querySelector("input[name=consent]").checked), false, "consent not ticked");
+  equal(await form.evaluate(() => document.querySelector("input[name=q1]:checked")), null, "18+ question not guessed");
+  assert(interaction.calls.every((call) => call.type !== "approve"), "never reached approval");
+});
+
+test("Naukri redirect to its result page after Apply is submitted; a refusal code is not", async () => {
+  const redirectJob = (id) => ({ platform: "naukri", jobId: id, url: `https://www.naukri.com/job-listings-java-developer-redirect-systems-kochi-1-to-3-years-${id}`, company: "Redirect Systems", jobTitle: "Java Developer" });
+  await freshPage();
+  const accepted = await run(redirectJob("181225900020"), { approve: "submit" });
+  equal(accepted.outcome.result, "submitted", accepted.outcome.reason);
+  await freshPage();
+  const refused = await run(redirectJob("181225900021"), { approve: "submit" });
+  equal(refused.outcome.result, "submission_unconfirmed", refused.outcome.reason);
+});
+
+test("Naukri redirect to its result page after the screening chat is submitted", async () => {
+  await freshPage();
+  const chatCandidate = loadCandidate({ instructionsText: `${SELF_CHECK_INSTRUCTIONS}Notice period: 30 days\n` });
+  const outcome = await processJob({ context, page, job: naukriChatJob("181225900007"), candidate: chatCandidate, criteria, interaction: scripted({ approve: "submit" }), log: () => {} });
+  equal(outcome.result, "submitted", outcome.reason);
+});
+
+test("a form you finish yourself while the run is paused is submitted once the site shows its thanks page", async () => {
+  await freshPage();
+  const bare = loadCandidate({ instructionsText: `${SELF_CHECK_INSTRUCTIONS}Location: Trivandrum, Kerala, India\n` });
+  const interaction = scripted();
+  interaction.resolveStop = async ({ page: form }) => {
+    await form.goto(`${inforJob().url}/applications/thanks?token=x`);
+    return "stop";
+  };
+  const outcome = await processJob({ context, page, job: inforJob(), candidate: bare, criteria: { ...criteria, applyControlWaitMs: 3000 }, interaction, log: () => {} });
+  equal(outcome.result, "submitted", outcome.reason);
+});
+
 test("tests never reached the real network", async () => {
   const real = allTraffic.flatMap((item) => item.unmatched).filter((line) => !/favicon\.ico/.test(line));
   equal(real.join(" | "), "", "unserved requests");

@@ -10,12 +10,29 @@
  */
 
 const { BasePlatform } = require("./base_platform");
+const { jobIdFromUrl } = require("../lib/job_identity");
 
 const JOB_AGE = { day: "1", week: "7", month: "30" };
 const RESULTS_PER_PAGE = 20;
 
 function slug(value) {
   return String(value || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+/**
+ * After a successful Apply, Naukri redirects to /myapply/saveApply with a
+ * per-job result: multiApplyResp={"<jobId>":200}. True only for this job's ID
+ * with code 200; any other page, job, or code is not a confirmation.
+ */
+function naukriApplyAccepted(url, jobId) {
+  try {
+    const parsed = new URL(url);
+    if (!/(^|\.)naukri\.com$/i.test(parsed.hostname) || !/^\/myapply\/saveApply\/?$/i.test(parsed.pathname)) return false;
+    const response = JSON.parse(parsed.searchParams.get("multiApplyResp") || "{}");
+    return Boolean(jobId && response) && Number(response[jobId]) === 200;
+  } catch (error) {
+    return false;
+  }
 }
 
 function readNaukriCards() {
@@ -111,7 +128,9 @@ function readNaukriChat() {
     options.push(text);
   };
   const lastItem = items.filter((item) => !item.classList.contains("loader")).pop();
-  const scopes = [drawer.querySelector(".footerWrapper"), lastItem].filter(Boolean);
+  // Single/multi-select answers are rendered in blocks next to (not inside) the footer and message list.
+  const answerBlocks = [...drawer.querySelectorAll(".singleselect-radiobutton, [class*='multiselect' i], [class*='checkbox-container' i]")];
+  const scopes = [drawer.querySelector(".footerWrapper"), ...answerBlocks, lastItem].filter(Boolean);
   let multiple = false;
   for (const scope of scopes) {
     for (const input of scope.querySelectorAll("input[type='radio'], input[type='checkbox']")) {
@@ -284,8 +303,11 @@ class NaukriPlatform extends BasePlatform {
    * Answers the screening chat with the same rules as forms: only answers
    * from profile.json and instructions.md; any other question stops.
    */
-  async answerChatbot(page, candidate, log = () => {}) {
-    const { decideField } = require("../application_filler");
+  async answerChatbot(page, candidate, log = () => {}, extras = {}) {
+    const { decideField, optionLabels, cleanLabel } = require("../application_filler");
+    const { typedDecision } = require("../application/application_engine");
+    const { canStore, saveAnswer, ANSWERS_PATH } = require("../application/answer_store");
+    const { interaction, job, answersPath } = extras;
     const answered = [];
     let count = 0;
     for (let turn = 0; turn < 20; turn += 1) {
@@ -300,7 +322,27 @@ class NaukriPlatform extends BasePlatform {
       }
       if (!chat.options.length && !chat.hasText) return { status: "stuck", reason: `No way to answer "${question}" was found in the chat.`, answered };
       const field = { label: question, type: chat.options.length ? "radio" : "text", options: chat.options, required: true };
-      const decision = chat.multiple ? { action: "stop", reason: "It asks for several choices at once; that is never guessed." } : decideField(field, candidate);
+      let decision = chat.multiple ? { action: "stop", reason: "It asks for several choices at once; that is never guessed." } : decideField(field, candidate);
+      if (!["fill", "select"].includes(decision.action) && !chat.multiple && interaction && interaction.interactive && typeof interaction.askAnswer === "function") {
+        // Nothing stored for this question: ask the person at the terminal, never guess.
+        const options = optionLabels(field);
+        for (let attempt = 0; attempt < 3 && !["fill", "select"].includes(decision.action); attempt += 1) {
+          const raw = await interaction.askAnswer({ job, field, reason: decision.reason, options, index: 1, total: 1 });
+          if (!String(raw || "").trim()) break;
+          const typed = typedDecision(field, raw, options);
+          if (typed.error) log(`  ${typed.error} Try again.`);
+          else {
+            decision = typed;
+            if (canStore(question) && typeof interaction.askSave === "function" && (await interaction.askSave(question))) {
+              const saved = saveAnswer(question, typed.value, answersPath || ANSWERS_PATH);
+              if (saved.saved) {
+                candidate.instructions.set(cleanLabel(question), typed.value);
+                log(`  saved "${saved.key}: ${saved.value}"`);
+              }
+            }
+          }
+        }
+      }
       if (!["fill", "select"].includes(decision.action)) return { status: "unanswered", question, reason: decision.reason, answered };
       if (decision.action === "select") {
         await page.locator(`[data-runner-chat="${chat.options.indexOf(decision.value)}"]`).first().click();
@@ -322,10 +364,13 @@ class NaukriPlatform extends BasePlatform {
 
   async clickDirectApply(page, button, options = {}) {
     const baseline = await this.confirmationCount(page);
+    const jobId = jobIdFromUrl(options.job?.url || options.job?.jobUrl || page.url(), "naukri") || String(options.job?.jobId || "");
+    const accepted = () => naukriApplyAccepted(page.url(), jobId);
     await page.locator(button.selector).first().click();
     const deadline = Date.now() + (this.criteria.confirmationTimeoutMs || 15000);
     while (Date.now() < deadline) {
       await page.waitForTimeout(1000);
+      if (accepted()) return { status: "submitted", reason: "Naukri accepted the application (its result page reports success for this job)." };
       const state = await page.evaluate(() => {
         const shown = (element) => Boolean(element && (element.offsetWidth || element.offsetHeight));
         return {
@@ -339,7 +384,7 @@ class NaukriPlatform extends BasePlatform {
           await saveChatbotSnapshot(page);
           return { status: "application_started", reason: "Naukri opened its screening-question chat after Apply. Answer it yourself in the browser; the run did not answer it." };
         }
-        const chat = await this.answerChatbot(page, options.candidate, options.log);
+        const chat = await this.answerChatbot(page, options.candidate, options.log, { interaction: options.interaction, job: options.job, answersPath: options.answersPath });
         const summary = chat.answered.map((item) => `"${item.question}" = ${item.answer}`).join("; ");
         if (chat.status === "unanswered") {
           return { status: "application_stopped_unknown_question", reason: `Naukri screening question "${chat.question}": ${chat.reason}${summary ? ` Answered first: ${summary}.` : ""} Not submitted.` };
@@ -348,8 +393,14 @@ class NaukriPlatform extends BasePlatform {
           await saveChatbotSnapshot(page);
           return { status: "application_started", reason: `${chat.reason}${summary ? ` Answered: ${summary}.` : ""} Not confirmed as submitted.` };
         }
-        const applied = await page.locator("#already-applied").first().isVisible({ timeout: 8000 }).catch(() => false)
-          || (await page.waitForSelector("#already-applied", { state: "visible", timeout: 8000 }).then(() => true).catch(() => false));
+        // Either the job page shows "Applied" or Naukri redirects to its result page.
+        const appliedDeadline = Date.now() + 8000;
+        let applied = false;
+        while (!applied && Date.now() < appliedDeadline) {
+          if (accepted()) return { status: "submitted", reason: `Naukri accepted the application after the screening chat.${summary ? ` Answers: ${summary}.` : ""}` };
+          applied = await page.locator("#already-applied").first().isVisible().catch(() => false);
+          if (!applied) await page.waitForTimeout(250);
+        }
         if (applied) return { status: "submitted", reason: `Naukri marks the job as "Applied" after the screening chat.${summary ? ` Answers: ${summary}.` : ""}` };
         const confirmation = await this.waitForConfirmation(page, baseline, 5000);
         if (confirmation) return { status: "submitted", reason: `Naukri confirmed: "${confirmation}".${summary ? ` Answers: ${summary}.` : ""}` };
@@ -364,4 +415,4 @@ class NaukriPlatform extends BasePlatform {
   }
 }
 
-module.exports = { NaukriPlatform, readNaukriCards, readNaukriHeader, readNaukriChat, slug };
+module.exports = { NaukriPlatform, naukriApplyAccepted, readNaukriCards, readNaukriHeader, readNaukriChat, slug };

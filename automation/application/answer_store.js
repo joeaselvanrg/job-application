@@ -28,6 +28,13 @@ const COMMON_QUESTIONS = [
   { key: "Sponsorship", hint: "do you need visa sponsorship? Yes or No" },
   { key: "Work authorization", hint: "for example Yes (authorized to work in India)" },
   { key: "Willing to relocate", hint: "Yes or No" },
+  { key: "Age 18 or older", hint: "Yes or No" },
+  { key: "Relatives at employer", hint: "do you have relatives at the companies you apply to? Yes or No (answered for every employer)" },
+  { key: "Signed non-compete", hint: "have you signed a non-compete / non-solicitation / confidentiality agreement with a previous employer? Yes or No" },
+  { key: "Consent to process personal data", hint: "Yes = tick \"allow us to process my personal information\" boxes automatically (legal declarations are never ticked)" },
+  { key: "Address line 1", hint: "only if forms ask for a street address" },
+  { key: "Address line 2", hint: "optional" },
+  { key: "Postcode", hint: "PIN code, only if forms ask" },
 ];
 
 /** A key whose parsed form equals the filler's cleaned form label. */

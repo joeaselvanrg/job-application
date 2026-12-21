@@ -70,8 +70,8 @@ function readArgs(argv) {
 /**
  * Whether the queue continues after a job. Redirects follow instructions.md
  * ("Redirect policy", "Max consecutive redirects"); security checks, missing
- * logins, and anything waiting on the user stop the queue with the browser
- * left open.
+ * logins, and anything waiting on the user pause the queue with the browser
+ * left open (see holdForUser).
  */
 const BATCH_STOP_ALL = new Set(["captcha_detected", "login_required"]);
 
@@ -92,6 +92,24 @@ function queueDecision(status, state, criteria = {}, options = {}) {
   }
   if (HOLD_OPEN.has(status)) return { stop: true, holdOpen: true, reason: "This application needs you; the browser stays open." };
   return { stop: false, holdOpen: false, reason: "" };
+}
+
+/**
+ * An application needs you: the browser stays open and the run waits. At a
+ * terminal, Enter moves on to the next job; without one, the run ends when
+ * the window is closed. Returns "next", "stop", or "closed".
+ */
+async function holdForUser({ context, interaction, remaining, log = console.log }) {
+  const closing = new AbortController();
+  const closed = browserClosed(context).then(() => {
+    closing.abort();
+    return "closed";
+  });
+  if (interaction.interactive && typeof interaction.waitForNext === "function") {
+    return Promise.race([closed, interaction.waitForNext({ remaining, signal: closing.signal })]);
+  }
+  log("The browser is left open for you. Close the window when you are done.");
+  return closed;
 }
 
 async function readQueue(queuePath = QUEUE_PATH) {
@@ -148,21 +166,25 @@ async function main() {
   }
 
   let stopAll = false;
+  let remaining = pending.length;
   for (const [platform, jobs] of groups) {
     if (stopAll) break;
     console.log(`\n=== ${platform}: ${jobs.length} job(s)`);
-    const { context, page } = await openSession(platform, { log: console.log });
-    let hold = false;
+    const session = await openSession(platform, { log: console.log });
+    const { context } = session;
+    let { page } = session;
     try {
       if (platform !== "company_careers") {
         const auth = await createPlatform(platform, { page, context, criteria }).authenticate({ wait: false });
         if (auth.status !== "logged_in") {
           console.log(`${platform}: ${auth.reason}`);
+          remaining -= jobs.length;
           console.log(`Skipped ${jobs.length} ${platform} job(s); nothing was recorded for them.`);
           continue;
         }
       }
       for (const job of jobs) {
+        remaining -= 1;
         console.log(`\n--- ${job.jobTitle || job.title} — ${job.company} (${job.url})`);
         let outcome;
         try {
@@ -180,26 +202,26 @@ async function main() {
         const decision = queueDecision(outcome.result, state, criteria, { batch: args.approveBatch });
         if (decision.reason) console.log(decision.reason);
         if (decision.stop) {
-          hold = decision.holdOpen;
-          stopAll = true;
-          break;
+          const next = decision.holdOpen ? await holdForUser({ context, interaction, remaining }) : "stop";
+          if (next === "closed") return;
+          if (next === "stop") {
+            stopAll = true;
+            break;
+          }
         }
-        for (const extra of context.pages().slice(1)) await extra.close().catch(() => {});
+        if (page.isClosed()) page = await context.newPage();
+        for (const extra of context.pages()) if (extra !== page) await extra.close().catch(() => {});
+        if (remaining) console.log(`Going to the next job (${remaining} left)...`);
         await page.waitForTimeout(args.delayMs);
       }
-      if (hold) {
-        console.log("The browser is left open for you. Close the window when you are done.");
-        await browserClosed(context);
-        return;
-      }
     } finally {
-      if (!hold) await context.close().catch(() => {});
+      await context.close().catch(() => {});
     }
   }
   console.log("\nDone. Outcomes are in applications.csv and data/job-history.json.");
 }
 
-module.exports = { HOLD_OPEN, readArgs, queueDecision, readQueue };
+module.exports = { HOLD_OPEN, readArgs, queueDecision, holdForUser, readQueue };
 
 if (require.main === module) {
   main().catch((error) => {
