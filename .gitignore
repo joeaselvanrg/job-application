@@ -9,3 +9,7 @@ instructions.local.md
 profile.json
 applications.csv
 resume.pdf
+# browser logins/cookies and private answers - never commit
+data/sessions/
+instructions.local.md
+logs/
