@@ -112,11 +112,12 @@ class CompanyCareersPlatform extends BasePlatform {
 
   /** Picks "Apply Manually" when the site asks how to start. Never autofill or "last application". */
   async chooseEntryMode(page) {
+    // Workday shows this either as a pop-up or as a full "Start Your Application" page.
     const dialog = page.locator("[role='dialog'], [aria-modal='true']").first();
-    if (!(await dialog.isVisible().catch(() => false))) return null;
-    const manual = dialog.getByRole("button", { name: ENTRY_MODE_MANUAL }).or(dialog.getByRole("link", { name: ENTRY_MODE_MANUAL })).first();
-    if (!(await manual.count().catch(() => 0))) return null;
-    await manual.click().catch(() => {});
+    const scope = (await dialog.isVisible().catch(() => false)) ? dialog : page;
+    const manual = scope.getByRole("button", { name: ENTRY_MODE_MANUAL }).or(scope.getByRole("link", { name: ENTRY_MODE_MANUAL })).first();
+    if (!(await manual.isVisible().catch(() => false))) return null;
+    await manual.click({ timeout: 8000 }).catch(() => {});
     return "Apply Manually";
   }
 
@@ -144,7 +145,16 @@ class CompanyCareersPlatform extends BasePlatform {
 
   async openApplication(job, header, page = this.page) {
     const control = await this.findApplyControl(page, this.criteria.applyControlWaitMs ?? DEFAULT_APPLY_WAIT_MS);
-    if (!control) return { status: "no_apply_method", reason: "The job page has no Apply button." };
+    if (!control) {
+      // Already on the "Start Your Application" page: choose Apply Manually instead of looking for another Apply button.
+      const mode = await this.chooseEntryMode(page);
+      if (mode) {
+        await page.waitForLoadState("domcontentloaded", { timeout: 30000 }).catch(() => {});
+        await page.waitForTimeout(1500).catch(() => {});
+        return { status: "form_opened", applicationType: "external", page, reason: `Chose "${mode}" on the start page.` };
+      }
+      return { status: "no_apply_method", reason: "The job page has no Apply button." };
+    }
     const popup = page.context().waitForEvent("page", { timeout: 8000 }).catch(() => null);
     const startUrl = page.url();
     await page.locator("[data-runner-apply='careers']").first().click();

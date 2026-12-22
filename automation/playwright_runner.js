@@ -27,6 +27,7 @@ const { loadProcessedKeys, recordOutcome, JobHistory } = require("./application/
 const { processJob } = require("./application/application_engine");
 const { createCliInteraction, createBatchInteraction } = require("./application/approval_gate");
 const { openSession } = require("./browser/session_manager");
+const { SNAPSHOT_STATUSES, employerPage, saveSnapshot } = require("./application/page_snapshot");
 const { browserClosed } = require("./browser/browser_manager");
 const { createPlatform, platformForJob } = require("./platforms");
 
@@ -183,12 +184,15 @@ async function main() {
           continue;
         }
       }
-      for (const job of jobs) {
+      jobsLoop: for (const job of jobs) {
         remaining -= 1;
+        let tries = 0;
+        let resume = null;
+        retryJob: for (;;) {
         console.log(`\n--- ${job.jobTitle || job.title} — ${job.company} (${job.url})`);
         let outcome;
         try {
-          outcome = await processJob({ context, page, job, candidate, criteria, interaction, log: console.log });
+          outcome = await processJob({ context, page, job, candidate, criteria, interaction, resumeFrom: resume, log: console.log });
         } catch (error) {
           if (/Target (page, context or browser )?(has been )?closed|browser has been closed/i.test(error.message)) {
             outcome = { result: "browser_closed", reason: "The browser was closed during the run.", finalUrl: "" };
@@ -198,21 +202,36 @@ async function main() {
         }
         await recordOutcome(job, outcome, { history });
         console.log(`[result] ${outcome.result} — ${outcome.reason}`);
+        if (SNAPSHOT_STATUSES.has(outcome.result)) {
+          const saved = await saveSnapshot({ context, page, job, outcome }).catch(() => null);
+          if (saved) console.log(`[snapshot] Saved what this page looked like to ${path.relative(ROOT, saved)}`);
+        }
         if (outcome.result === "browser_closed") return;
         const decision = queueDecision(outcome.result, state, criteria, { batch: args.approveBatch });
         if (decision.reason) console.log(decision.reason);
         if (decision.stop) {
           const next = decision.holdOpen ? await holdForUser({ context, interaction, remaining }) : "stop";
           if (next === "closed") return;
-          if (next === "stop") {
+          if (next === "retry" && tries < 3) {
+            // You signed in or finished a step in the browser: open the same job again; the saved login is reused.
+            tries += 1;
+            if (page.isClosed()) page = await context.newPage();
+            resume = employerPage({ context, page, platform });
+            for (const extra of context.pages()) if (extra !== page && extra !== resume) await extra.close().catch(() => {});
+            console.log(resume ? `Continuing this application from the page you are on (${new URL(resume.url()).hostname})...` : "Filling this application again...");
+            continue retryJob;
+          }
+          if (next === "stop" || next === "retry") {
             stopAll = true;
-            break;
+            break jobsLoop;
           }
         }
         if (page.isClosed()) page = await context.newPage();
         for (const extra of context.pages()) if (extra !== page) await extra.close().catch(() => {});
         if (remaining) console.log(`Going to the next job (${remaining} left)...`);
         await page.waitForTimeout(args.delayMs);
+        break;
+        }
       }
     } finally {
       await context.close().catch(() => {});

@@ -122,12 +122,13 @@ function createCliInteraction(options = {}) {
       const answer = await ask("Submit it yourself in the browser if you want to, then type DONE (or SKIP if you did not submit): ");
       return /^done$/i.test(answer) ? "done" : "skip";
     },
-    /** Keeps the browser open until you answer here ("next" or "stop") or close it (signal aborts: "stop"). */
+    /** Keeps the browser open until you answer here ("next", "retry" or "stop") or close it (signal aborts: "stop"). */
     async waitForNext({ remaining = 0, signal } = {}) {
       if (!interactive || signal?.aborted) return "stop";
+      const again = "type RETRY to fill this application again (after you signed in or finished a step)";
       const question = remaining
-        ? `Finish in the browser if you want to, then press Enter to go to the next job (${remaining} left), or type STOP to end the run: `
-        : "This was the last job. Finish in the browser if you want to, then press Enter to end the run: ";
+        ? `Finish in the browser if you want to, then ${again}, press Enter for the next job (${remaining} left), or type STOP to end the run: `
+        : `Finish in the browser if you want to, then ${again}, or press Enter to end the run: `;
       const rl = readline.createInterface({ input, output });
       const answer = await new Promise((resolve) => {
         rl.once("close", () => resolve("stop"));
@@ -135,6 +136,7 @@ function createCliInteraction(options = {}) {
         rl.question(question, resolve);
       });
       rl.close();
+      if (/^(retry|r|again)$/i.test(String(answer).trim())) return "retry";
       return remaining && !/^(stop|quit|exit|q)$/i.test(String(answer).trim()) ? "next" : "stop";
     },
   };

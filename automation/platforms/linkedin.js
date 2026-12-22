@@ -188,13 +188,18 @@ class LinkedInPlatform extends BasePlatform {
     this.discoveryRequiresLogin = true;
     this.combineRoles = false;
     this.loginUrlPattern = /linkedin\.com\/(login|signup|authwall|uas\/login|checkpoint\/lg|m\/login)/i;
-    this.applyRootSelectors = [".jobs-easy-apply-modal", "[data-test-modal-id='easy-apply-modal']", ".jobs-easy-apply-content"];
+    this.applyRootSelectors = ["dialog[open]", ".jobs-easy-apply-modal", "[data-test-modal-id='easy-apply-modal']", ".jobs-easy-apply-content"];
   }
 
   async isLoggedIn() {
     const url = this.page.url();
     if (!/linkedin\.com/i.test(url) || this.isLoginUrl(url)) return false;
-    return this.page.evaluate(() => Boolean(document.querySelector("a[href*='/mynetwork/'], a[href*='/messaging/'], .global-nav__me"))).catch(() => false);
+    // LinkedIn's 2026 header no longer has the old nav links, so also accept a signed-in area URL with no sign-in form on the page.
+    return this.page.evaluate(() => {
+      if (document.querySelector("input[name='session_password'], #password, form.login__form")) return false;
+      if (document.querySelector("a[href*='/mynetwork/'], a[href*='/messaging/'], .global-nav__me")) return true;
+      return /^\/(feed|jobs|mynetwork|messaging|notifications|in)(\/|$)/.test(location.pathname);
+    }).catch(() => false);
   }
 
   searchUrl(query, pageIndex = 0, variant = "location") {
@@ -349,7 +354,7 @@ class LinkedInPlatform extends BasePlatform {
       if (gate) return gate;
       const opened = await this.page.evaluate(() => {
         const visible = (element) => !!(element && (element.offsetWidth || element.offsetHeight));
-        const dialog = [...document.querySelectorAll("[role='dialog'], .jobs-easy-apply-modal, [data-test-modal-id='easy-apply-modal']")].find((element) => visible(element) && element.querySelector("input, select, textarea, button"));
+        const dialog = [...document.querySelectorAll("dialog[open], [role='dialog'], [aria-modal='true'], .jobs-easy-apply-modal, [data-test-modal-id='easy-apply-modal']")].find((element) => visible(element) && element.querySelector("input, select, textarea, button"));
         return Boolean(dialog) || /\/apply(\/|\?|$)/.test(location.pathname + location.search);
       }).catch(() => false);
       if (opened || this.page.url() !== startUrl && /\/apply/.test(this.page.url())) {

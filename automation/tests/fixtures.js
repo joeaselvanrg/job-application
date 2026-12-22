@@ -229,6 +229,28 @@ function serve(rawUrl) {
     if (route === `${WORKDAY_BASE}/job/Kochi/No-Button_R2`) return page("Java Developer - Acme Careers", `<h1>Java Developer</h1><p>${DESCRIPTION}</p>`);
     return null;
   }
+  if (host === "late.example.com") {
+    if (url.pathname === "/start/job") return page("Software Engineer - Barclays-like", `<h1>Java Developer</h1><div class="company-name">Acme</div><div id="content"><p>${DESCRIPTION}</p></div><a href="/start/apply">Apply</a>`);
+    if (url.pathname === "/start/apply") {
+      return page("Start Your Application", `<h2>Start Your Application</h2><p>Autofill with Resume or Apply Manually</p>
+        <button type="button" onclick="window.__mode='autofill'">Autofill with Resume</button>
+        <button type="button" id="manual">Apply Manually</button>
+        <button type="button" onclick="window.__mode='last'">Use My Last Application</button>
+        <script>document.getElementById('manual').addEventListener('click', () => { window.__mode = 'manual'; document.body.innerHTML = '<h1>Java Developer</h1><form id="application_form" onsubmit="return false">' +
+          '<label for="fn">First name *</label><input id="fn" required><label for="ln">Last name *</label><input id="ln" required>' +
+          '<label for="em">Email *</label><input id="em" type="email" required><label for="ph">Phone *</label><input id="ph" type="tel" required>' +
+          '<label for="cv">Resume/CV *</label><input id="cv" type="file" required><input type="submit" value="Submit Application"></form>'; });</script>`);
+    }
+    // Ripplehire-style single page: Apply changes the hash, and the form is drawn about 2.5 seconds later.
+    return page("Careers at Late", `<h1>Java Developer</h1><div class="company-name">Acme</div><div id="content"><p>${DESCRIPTION}</p></div>
+      <button type="button" id="ap">Apply</button>
+      <script>document.getElementById('ap').addEventListener('click', () => { location.hash = '#apply/job/1'; setTimeout(() => {
+        document.body.innerHTML = '<h1>You are applying for Java Developer</h1><form id="application_form" onsubmit="return false">' +
+          '<label for="fn">First name *</label><input id="fn" required><label for="ln">Last name *</label><input id="ln" required>' +
+          '<label for="em">Email ID *</label><input id="em" type="email" required><label for="ph">Contact number *</label><input id="ph" type="tel" required>' +
+          '<label for="cv">Resume/CV *</label><input id="cv" type="file" required><input type="submit" value="Submit Application"></form>';
+      }, 2500); });</script>`);
+  }
   if (host === "careers.infor.com") {
     if (route === `careers.infor.com/en/postings/${INFOR_ID}`) return INFOR_JOB;
     if (route === `careers.infor.com/en/postings/${INFOR_ID}/apply`) return INFOR_FORM;
@@ -314,13 +336,14 @@ function serve(rawUrl) {
           });
         </script>`);
     }
-    const companySite = url.pathname.match(/^\/job-listings-java-developer-acme-kochi-1-to-3-years-(181225900010|181225900011)$/);
+    const companySite = url.pathname.match(/^\/job-listings-java-developer-acme-kochi-1-to-3-years-(181225900010|181225900011|181225900012|181225900013)$/);
     if (companySite) {
       const target = companySite[1] === "181225900010" ? "Java-Developer_R1" : "No-Button_R2";
+      const companyHref = companySite[1] === "181225900013" ? "https://late.example.com/start/job" : companySite[1] === "181225900012" ? "https://late.example.com/candidate/#detail/job/1" : `https://acme.wd5.myworkdayjobs.com/en-US/careers/job/Kochi/${target}`;
       return page("Java Developer - Acme - Kochi", `<header><h1 class="styles_jd-header-title__x1">Java Developer</h1>
         <div class="styles_jd-header-comp-name__y1"><a href="#">Acme</a></div>
         <div class="styles_jhc__exp__z1"><span>1-3 Yrs</span></div><div class="styles_jhc__location__w1"><a>Kochi</a></div></header>
-        <a id="company-site-button" target="_blank" href="https://acme.wd5.myworkdayjobs.com/en-US/careers/job/Kochi/${target}">Apply on company site</a>
+        <a id="company-site-button" target="_blank" href="${companyHref}">Apply on company site</a>
         <section class="styles_job-desc-container"><div class="styles_JDC__dang-inner-html__q1">${DESCRIPTION}</div></section>`);
     }
     const winspire = url.pathname.match(/^\/job-listings-java-developer-junior-winspire-tech-bengaluru-0-to-5-years-(151226500922|151226500923)$/);

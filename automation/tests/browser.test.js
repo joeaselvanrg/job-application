@@ -354,6 +354,51 @@ test("company site: without an interactive terminal a sign-in wall is login_requ
   equal(await wd.inputValue("#p"), "");
 });
 
+test("single-page career site (Ripplehire-style): the form drawn a moment after Apply is waited for, then filled", async () => {
+  await freshPage();
+  const interaction = scripted({ approve: "skip" });
+  const outcome = await processJob({ context, page, job: naukriJob("181225900012"), candidate, criteria: { ...criteria, applyControlWaitMs: 3000, formWaitMs: 8000 }, interaction, log: () => {} });
+  equal(outcome.result, "skipped_by_user", outcome.reason);
+  const form = context.pages().find((item) => item.url().includes("late.example.com"));
+  equal(await form.inputValue("#fn"), "Joea");
+  equal(await form.inputValue("#ln"), "Selvan");
+  assert(interaction.calls.some((call) => call.type === "approve"), "reached approval");
+});
+
+test("Workday-style full-page 'Start Your Application': Apply Manually is chosen, never Autofill or Use My Last Application", async () => {
+  await freshPage();
+  const interaction = scripted({ approve: "skip" });
+  const outcome = await processJob({ context, page, job: naukriJob("181225900013"), candidate, criteria: { ...criteria, applyControlWaitMs: 3000, formWaitMs: 5000 }, interaction, log: () => {} });
+  equal(outcome.result, "skipped_by_user", outcome.reason);
+  const form = context.pages().find((item) => item.url().includes("/start/apply"));
+  equal(await form.evaluate(() => window.__mode), "manual");
+  equal(await form.inputValue("#fn"), "Joea");
+});
+
+test("RETRY continues on the page you are already on, without reopening the job", async () => {
+  await freshPage();
+  await page.goto("https://late.example.com/start/apply");
+  await page.click("#manual");
+  const interaction = scripted({ approve: "skip" });
+  const outcome = await processJob({ context, page, resumeFrom: page, job: naukriJob("181225900013"), candidate, criteria: { ...criteria, formWaitMs: 3000 }, interaction, log: () => {} });
+  equal(outcome.result, "skipped_by_user", outcome.reason);
+  equal(await page.inputValue("#fn"), "Joea");
+  assert(!traffic.requests.some((line) => /naukri\.com/.test(line)), "the Naukri job page was not reopened");
+});
+
+test("a page the run does not understand is saved to logs for later, without credentials or form values", async () => {
+  const { saveSnapshot } = require("../application/page_snapshot");
+  await freshPage();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "snap-"));
+  await page.goto("https://winspire.example.com/careers");
+  const file = await saveSnapshot({ context, page, dir, job: { company: "Winspire Tech", jobTitle: "Java Developer - Junior", url: "https://x/1" }, outcome: { result: "unrelated_page", reason: "test" } });
+  const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+  equal(saved.url, "https://winspire.example.com/careers");
+  assert(saved.headings.includes("Open positions"), "headings recorded");
+  assert(saved.buttons.length > 0, "buttons recorded");
+  equal(saved.result, "unrelated_page");
+});
+
 test("company site: a page that never shows an Apply control is no_apply_method after the wait", async () => {
   await freshPage();
   const outcome = await processJob({ context, page, job: naukriJob("181225900011"), candidate, criteria: { ...criteria, applyControlWaitMs: 1500 }, interaction: scripted(), log: () => {} });

@@ -326,6 +326,23 @@ async function waitForUserToClear({ careers, target, job, classified, interactio
   return { ...current, reason: `${current.reason} Timed out waiting for you.` };
 }
 
+/**
+ * Single-page career sites (Ripplehire, Darwinbox, ...) change the URL hash when you press Apply and draw the form a moment later.
+ * Reading the page straight away still sees the job description, so keep looking until the form (or a login wall) shows up.
+ */
+async function settleAfterApply({ careers, target, job, classified, criteria = {}, log }) {
+  const deadline = Date.now() + (criteria.formWaitMs ?? 10000);
+  let current = classified;
+  while (current.result === "job_page_found" && Date.now() < deadline) {
+    await target.waitForTimeout(700).catch(() => {});
+    const next = await careers.classifyPage(target, job).catch(() => null);
+    if (!next) break;
+    current = next;
+  }
+  if (current !== classified) log(`[external] ${current.result} — ${current.reason} (${current.finalUrl})`);
+  return current;
+}
+
 async function runExternal({ context, page, job, candidate, criteria = {}, interaction, log }) {
   const careers = new CompanyCareersPlatform({ page, context, criteria, log });
   let target = page;
@@ -343,10 +360,17 @@ async function runExternal({ context, page, job, candidate, criteria = {}, inter
   // Up to three rounds: job page -> Apply -> (sign-in wall -> back on the job page) -> Apply -> form.
   for (let round = 0; round < 3 && classified.result === "job_page_found"; round += 1) {
     const opened = await careers.openApplication(job, classified.header, target);
-    if (opened.status !== "form_opened") return { status: opened.status, reason: opened.reason, finalUrl: target.url() };
+    if (opened.status !== "form_opened") {
+      // The earlier click may already have switched this single-page site to its form.
+      const now = await settleAfterApply({ careers, target, job, classified: await careers.classifyPage(target, job), criteria, log });
+      if (now.result !== "application_form_found") return { status: opened.status, reason: opened.reason, finalUrl: target.url() };
+      classified = now;
+      break;
+    }
     target = opened.page;
     classified = await careers.classifyPage(target, job);
     log(`[external] ${classified.result} — ${classified.reason} (${classified.finalUrl})`);
+    classified = await settleAfterApply({ careers, target, job, classified, criteria, log });
     classified = await waitForUserToClear({ careers, target, job, classified, interaction, criteria, log });
   }
   if (classified.result !== "application_form_found") return { status: classified.result, reason: classified.reason, finalUrl: classified.finalUrl };
@@ -355,7 +379,7 @@ async function runExternal({ context, page, job, candidate, criteria = {}, inter
   return { ...result, finalUrl: target.url() };
 }
 
-async function processJob({ context, page, job, candidate, criteria = {}, interaction, log = console.log }) {
+async function processJob({ context, page, job, candidate, criteria = {}, interaction, resumeFrom = null, log = console.log }) {
   const platform = platformForJob(job);
   candidate.jobContext = { location: job.location || "", company: job.company || "", title: job.jobTitle || job.title || "" };
   const adapter = createPlatform(platform, { page, context, criteria, log });
@@ -366,6 +390,12 @@ async function processJob({ context, page, job, candidate, criteria = {}, intera
     applicationType: applicationType || outcome.applicationType || "",
     review: outcome.review,
   });
+
+  if (resumeFrom && !resumeFrom.isClosed()) {
+    // Continue where you left off (after signing in or finishing a step): the page is already open, so nothing is reopened.
+    log(`[resume] Continuing on ${resumeFrom.url().split("?")[0]}`);
+    return done(await runExternal({ context, page: resumeFrom, job, candidate, criteria, interaction, log }), "external");
+  }
 
   if (platform === "company_careers") {
     await adapter.openJob(job);

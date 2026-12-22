@@ -86,12 +86,18 @@ class BasePlatform {
     await this.goto(this.homeUrl);
     await this.pause(1500);
     const deadline = Date.now() + timeoutMs;
+    // A quick check still gives a saved session time to render: pages like LinkedIn's feed build their nav after load.
+    const graceUntil = Date.now() + (this.criteria.loginCheckMs ?? 15000);
     let announced = false;
     while (true) {
       if (await this.isLoggedIn()) return { status: "logged_in", reason: `${this.label} session is active.` };
       const security = await this.securityGate();
       if (!wait) {
-        return security || { status: "login_required", reason: `Not logged in to ${this.label}. Run: npm run login -- --platform ${this.name}` };
+        if (security || Date.now() >= graceUntil) {
+          return security || { status: "login_required", reason: `Not logged in to ${this.label}. Run: npm run login -- --platform ${this.name}` };
+        }
+        await this.pause(1000);
+        continue;
       }
       if (!announced) {
         this.log(`Log in to ${this.label} yourself in the opened browser (complete any CAPTCHA/OTP yourself). Waiting up to ${Math.round(timeoutMs / 60000)} minutes...`);

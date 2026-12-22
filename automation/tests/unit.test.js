@@ -216,8 +216,19 @@ test("a held job goes to the next one on Enter, ends on STOP, and ends when the 
   };
   equal(await hold(({ input }) => input.write("\n")), "next");
   equal(await hold(({ input }) => input.write("STOP\n")), "stop");
+  equal(await hold(({ input }) => input.write("retry\n")), "retry", "fill the same job again");
+  equal(await hold(({ input }) => input.write("RETRY\n"), 0), "retry", "also on the last job");
   equal(await hold(({ input }) => input.write("\n"), 0), "stop", "last job");
   equal(await hold(({ context }) => context.emit("close")), "closed");
+});
+
+test("a candidate-portal /login or /auth/login page is login_required, not an unrelated page", () => {
+  const { classifyDestination } = require("../external_apply");
+  for (const url of ["https://hris.example.com/ehire/candidate-application/login?data=abc", "https://m2p.darwinbox.in/ms/candidatev2/main/auth/login", "https://jobs.example.com/signin"]) {
+    equal(classifyDestination({ url, title: "Welcome", text: "Enter your email", fields: [{ type: "email", label: "Email" }] }).result, "login_required", url);
+  }
+  const form = classifyDestination({ url: "https://jobs.example.com/login-help/apply", title: "Apply", text: "Apply for this job", fields: [{ type: "text", label: "First name" }, { type: "text", label: "Last name" }] });
+  assert(form.result !== "login_required", "an application form is never treated as a login page");
 });
 
 test("approval gate never approves without an interactive terminal", async () => {

@@ -94,6 +94,14 @@ function isLogin(page) {
   const password = (page.fields || []).some((field) => field.type === "password");
   const signIn = /sign in|log in|login|create an account|authentication required/.test(blob);
   if (password && signIn) return true;
+  // Candidate portals (peopleHum, Darwinbox, ...) send you to /login or /auth/login first, often with no password box yet.
+  let path = "";
+  try {
+    path = new URL(page.url).pathname.toLowerCase();
+  } catch (error) {
+    path = "";
+  }
+  if (/(^|\/)(log-?in|sign-?in|signin|auth\/login|candidate-login)\/?$/.test(path) && !isApplicationForm(page)) return true;
   // A stale "Sign In" title must not hide a form that has already appeared (single-page apps rarely retitle).
   return /^(sign in|log in|login)\b/.test(title) && !(page.fields || []).some(isApplicationField);
 }
